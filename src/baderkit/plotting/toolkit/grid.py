@@ -494,7 +494,9 @@ class GridPlotter(StructurePlotter):
             self.add_slice(hkl, d, key)
         return plotter
 
-    def _attach_depth_sorter(self, actor, mesh: pv.PolyData) -> vtk.vtkDepthSortPolyData:
+    def _attach_depth_sorter(
+        self, actor, mesh: pv.PolyData
+    ) -> vtk.vtkDepthSortPolyData:
         sorter = vtk.vtkDepthSortPolyData()
         sorter.SetInputData(mesh)
         sorter.SetDirectionToBackToFront()

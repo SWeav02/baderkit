@@ -483,7 +483,10 @@ class StructurePlotter(VtkPlotter):
             n = len(visible_idx)
             for i in range(n):
                 for j in range(i + 1, n):
-                    key = (min(int(vis_sites[i]), int(vis_sites[j])), max(int(vis_sites[i]), int(vis_sites[j])))
+                    key = (
+                        min(int(vis_sites[i]), int(vis_sites[j])),
+                        max(int(vis_sites[i]), int(vis_sites[j])),
+                    )
                     if key in pair_set and dists[i, j] > 1e-6:
                         segments.append(
                             (vis_coords[i], vis_coords[j], vis_colors[i], vis_colors[j])
@@ -491,9 +494,7 @@ class StructurePlotter(VtkPlotter):
         else:
             cov_r = self._get_covalent_radii()[vis_sites]
             cutoffs = self.bond_cutoff_scale * (cov_r[:, None] + cov_r[None, :])
-            ii, jj = np.where(
-                np.triu((dists > 1e-6) & (dists <= cutoffs), k=1)
-            )
+            ii, jj = np.where(np.triu((dists > 1e-6) & (dists <= cutoffs), k=1))
             for i, j in zip(ii, jj):
                 segments.append(
                     (vis_coords[i], vis_coords[j], vis_colors[i], vis_colors[j])
