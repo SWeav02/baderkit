@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
 
 import numpy as np
+import pytest
 from pymatgen.core import Lattice
 
-from baderkit.plotting.toolkit import GridPlotter, StructurePlotter
 from baderkit.toolkit import Grid, Structure
+
+pytest.importorskip("pyvista")
+pytest.importorskip("pyvistaqt")
+
+from baderkit.plotting.toolkit import GridPlotter, StructurePlotter
 
 
 def _make_ethene_structure() -> Structure:
