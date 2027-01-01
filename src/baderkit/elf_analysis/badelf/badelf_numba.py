@@ -238,6 +238,10 @@ def get_outside_partition_assignments(
         # get charge and corresponding unassigned point index
         charge = tie_charges[sorted_idx]
         point_idx = tie_indices[sorted_idx]
+        # get indices and possible sites/fracs before assigning
+        i, j, k = unassigned_indices[point_idx]
+        sites = site_assignments[point_idx]
+        fracs = site_fractions[point_idx]
         # assign charges for this point. We need to do this before approximating
         # the best improvement
         for site, frac in zip(sites, fracs):
@@ -246,11 +250,6 @@ def get_outside_partition_assignments(
             # assign charge/volume
             charges[site] += charge * frac
             volumes[site] += frac
-
-        # get indices and possible sites/fracs
-        i, j, k = unassigned_indices[point_idx]
-        sites = site_assignments[point_idx]
-        fracs = site_fractions[point_idx]
         # Assign to the basin where the added charge will most improve the approximate charge
         best_improvement = -1.0
         best_frac = 0.0

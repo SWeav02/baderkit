@@ -275,9 +275,12 @@ def find_site_in_tol(
     chunked_coords,
     site_coords,
     tol,
+    shape=None,
 ):
-    # get distance to each chunked coord
+    # get distance to each chunked coord (with periodic wrap when shape is provided)
     diffs = chunked_coords - site_coords
+    if shape is not None:
+        diffs = diffs - shape * np.round(diffs / shape)
     # Match wrapped coord to site
     index = -1
     best_dist = np.inf
@@ -435,6 +438,7 @@ def get_canonical_bonds(
                 chunked_coords,
                 trans_site_coords,
                 tol,
+                shape,
             )
             if not in_tol:
                 all_in_tol = False
@@ -528,6 +532,7 @@ def generate_symmetric_bonds(
                 chunked_coords=chunked_coords,
                 site_coords=test_trans_site_coord,
                 tol=tol,
+                shape=shape,
             )
             if not in_tol:
                 all_in_tol = False
@@ -545,6 +550,7 @@ def generate_symmetric_bonds(
                 chunked_coords=chunked_coords,
                 site_coords=test_trans_neigh_coord,
                 tol=tol,
+                shape=shape,
             )
             if not in_tol:
                 all_in_tol = False
@@ -557,16 +563,19 @@ def generate_symmetric_bonds(
             # can be slightly different if atoms aren't at exact positions
             plane_vector = trans_neigh_coord - trans_site_coord
 
+            # calculate full bond distance before scaling by frac
+            full_cart_vector = plane_vector @ frac2cart
+            dist = np.linalg.norm(full_cart_vector)
             # get fractional vector
             plane_vector *= frac
-            # calculate radius and dist
             cart_vector = plane_vector @ frac2cart
-            dist = np.linalg.norm(cart_vector)
             radius = np.linalg.norm(cart_vector)
 
             # get plane equation
             plane_point = plane_vector + trans_site_coord
-            plane_vector = plane_vector / np.linalg.norm(plane_vector)
+            p_norm = np.linalg.norm(plane_vector)
+            if p_norm > 0.0:
+                plane_vector = plane_vector / p_norm
             # set plane equation
             all_bonds[bond_idx, 0] = site_idx
             all_bonds[bond_idx, 1] = neigh_idx
