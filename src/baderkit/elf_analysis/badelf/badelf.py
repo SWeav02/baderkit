@@ -476,6 +476,7 @@ class Badelf(BaseElfAnalysis):
                 (plane_atom_volumes, transforms, site_indices)
             )
             sorted_indices = np.lexsort(combined_sort.T)
+            site_indices = site_indices[sorted_indices]
             transforms = transforms[sorted_indices]
             plane_points = plane_points[sorted_indices]
             plane_vectors = plane_vectors[sorted_indices]
