@@ -409,8 +409,8 @@ class CriticalPoints(BaseAnalysis):
                 group_type = 2
             # other shapes (multiple rings, holes and rings) we will treat similar
             # to our standard cages, so we mark everything else this way
-            # else:
-            #     group_type = 2
+            else:
+                group_type = 2
 
             # append our groups and types
             group_types.append(group_type)
@@ -424,9 +424,10 @@ class CriticalPoints(BaseAnalysis):
 
     def _get_extrema_persistence_groups(self):
 
-        maxima_betti, minima_betti, maxima_groups, minima_groups = (
-            self.bader.get_betti_numbers(return_groups=True)
-        )
+        maxima_betti = self.bader.maxima_betti_numbers
+        minima_betti = self.bader.minima_betti_numbers
+        maxima_groups = self.bader.maxima_betti_groups
+        minima_groups = self.bader.minima_betti_groups
 
         maxima_vox = self.bader.maxima_vox
         minima_vox = self.bader.minima_vox

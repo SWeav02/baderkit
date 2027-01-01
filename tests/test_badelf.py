@@ -79,6 +79,12 @@ def test_running_badelf_methods(tmp_path, method):
     # make sure we find the electride site
     assert badelf.num_nnas == 1
 
+    # Symmetry-equivalent Ca sites should have identical charges
+    if method in ("badelf", "voronelf"):
+        assert badelf.atom_charges[0] == pytest.approx(
+            badelf.atom_charges[1], rel=1e-12
+        )
+
     # Tolerant JSON comparison
     assert_nested_equal(json_results, expected_json)
 

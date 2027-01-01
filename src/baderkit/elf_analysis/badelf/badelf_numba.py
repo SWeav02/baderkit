@@ -243,7 +243,7 @@ def get_outside_partition_assignments(
 
             if trans_idx == current_break and found:
                 if n_found > max_fracs:
-                    order = np.argsort(local_counts[:n_found])[:max_fracs]
+                    order = np.argsort(local_counts[:n_found])[-max_fracs:][::-1]
                     new_total = 0.0
                     for idx in range(max_fracs):
                         new_total += local_counts[order[idx]]
@@ -305,11 +305,15 @@ def get_outside_partition_assignments(
             tie_indices.append(point_idx)
             tie_charges.append(charge)
 
-    # Pre-check exact golden behavior by placing sites/fracs lookup after charge/vol loop
     sorted_indices = np.flip(np.argsort(np.array(tie_charges)))
     for sorted_idx in sorted_indices:
         charge = tie_charges[sorted_idx]
         point_idx = tie_indices[sorted_idx]
+        i = unassigned_indices[point_idx, 0]
+        j = unassigned_indices[point_idx, 1]
+        k = unassigned_indices[point_idx, 2]
+        sites = site_assignments[point_idx]
+        fracs = site_fractions[point_idx]
         for m in range(max_fracs):
             frac = fracs[m]
             if frac == 0.0:
@@ -318,14 +322,15 @@ def get_outside_partition_assignments(
             charges[site] += charge * frac
             volumes[site] += frac
 
-        i = unassigned_indices[point_idx, 0]
-        j = unassigned_indices[point_idx, 1]
-        k = unassigned_indices[point_idx, 2]
-        sites = site_assignments[point_idx]
-        fracs = site_fractions[point_idx]
+        best_frac = 0.0
+        for m in range(max_fracs):
+            frac = fracs[m]
+            if frac == 0.0:
+                break
+            if frac > best_frac:
+                best_frac = frac
 
         best_improvement = -1.0
-        best_frac = 0.0
         best_site = -1
         for m in range(max_fracs):
             frac = fracs[m]

@@ -83,7 +83,7 @@ class NeargridMethod(MethodBase):
         )
         vacuum_mask = labels == vacuum_label
         refinement_mask[self.extrema_mask] = False
-        labels[refinement_mask & vacuum_mask] = -labels[refinement_mask & vacuum_mask]
+        labels[refinement_mask | vacuum_mask] = -labels[refinement_mask | vacuum_mask]
         labels, images = refine_fast_neargrid(
             data=reference_data,
             labels=labels,

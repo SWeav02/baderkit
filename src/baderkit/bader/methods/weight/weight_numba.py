@@ -315,20 +315,38 @@ def _assign_weight_edges(
                 neigh_num += 1
 
         if neigh_num == 0:
-            si, sj, sk, ni, nj, nk = get_best_neighbor(
-                data=reference_data,
-                i=ei,
-                j=ej,
-                k=ek,
-                neighbor_transforms=all_neighbor_transforms,
-                neighbor_dists=all_neighbor_dists,
-                use_minima=use_minima,
-            )
+            best_grad = -1.0
+            si = sj = sk = 0
+            ni, nj, nk = ei, ej, ek
+            for t in range(all_neighbor_transforms.shape[0]):
+                tsi = all_neighbor_transforms[t, 0]
+                tsj = all_neighbor_transforms[t, 1]
+                tsk = all_neighbor_transforms[t, 2]
+                tni, tnj, tnk = wrap_point(ei + tsi, ej + tsj, ek + tsk, nx, ny, nz)
+                tn_flat = coords_to_flat(tni, tnj, tnk, ny_nz, nz)
+                if labels[tn_flat] == vacuum_label:
+                    continue
+                if use_minima:
+                    grad = (
+                        base_value - reference_data[tni, tnj, tnk]
+                    ) / all_neighbor_dists[t]
+                else:
+                    grad = (
+                        reference_data[tni, tnj, tnk] - base_value
+                    ) / all_neighbor_dists[t]
+                if grad > best_grad:
+                    best_grad = grad
+                    si, sj, sk = tsi, tsj, tsk
+                    ni, nj, nk = tni, tnj, tnk
             neigh_idx = coords_to_flat(ni, nj, nk, ny_nz, nz)
             neigh_label = labels[neigh_idx]
             flux_array[edge_idx, 0] = 1.0
             best_neigh = IMAGE_TO_INT[si, sj, sk]
-            if neigh_label >= 0 and neigh_label != unlabeled_value:
+            if (
+                neigh_label >= 0
+                and neigh_label != unlabeled_value
+                and neigh_label != vacuum_label
+            ):
                 neigh_array[edge_idx, 0] = neigh_label
             else:
                 neigh_array[edge_idx, 0] = -neigh_idx - 1
@@ -465,7 +483,32 @@ def _assign_weight_edges(
                     si = ssi
                     sj = ssj
                     sk = ssk
-            neigh_idx = highest_neigh
+            if highest_neigh == -1:
+                for t in range(all_neighbor_transforms.shape[0]):
+                    ti = all_neighbor_transforms[t, 0]
+                    tj = all_neighbor_transforms[t, 1]
+                    tk = all_neighbor_transforms[t, 2]
+                    ii, jj, kk, ssi, ssj, ssk = wrap_point_w_shift(
+                        i + ti, j + tj, k + tk, nx, ny, nz
+                    )
+                    n_flat = coords_to_flat(ii, jj, kk, ny_nz, nz)
+                    if labels[n_flat] == best_label:
+                        neigh_value = reference_data[ii, jj, kk]
+                        if (
+                            highest_neigh == -1
+                            or (not use_minima and neigh_value > highest_val)
+                            or (use_minima and neigh_value < highest_val)
+                        ):
+                            highest_neigh = n_flat
+                            highest_val = neigh_value
+                            si = ssi
+                            sj = ssj
+                            sk = ssk
+            if highest_neigh == -1:
+                neigh_idx = idx
+                si = sj = sk = 0
+            else:
+                neigh_idx = highest_neigh
 
         images[idx, 0] += si + images[neigh_idx, 0]
         images[idx, 1] += sj + images[neigh_idx, 1]

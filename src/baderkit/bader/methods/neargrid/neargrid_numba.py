@@ -438,6 +438,11 @@ def refine_fast_neargrid(
             i = refinement_indices[vox_idx, 0]
             j = refinement_indices[vox_idx, 1]
             k = refinement_indices[vox_idx, 2]
+            labels[i, j, k] = -abs(labels[i, j, k])
+        for vox_idx in prange(n_ref):
+            i = refinement_indices[vox_idx, 0]
+            j = refinement_indices[vox_idx, 1]
+            k = refinement_indices[vox_idx, 2]
             flat_idx = coords_to_flat(i, j, k, ny_nz, nz)
             label = abs(labels[i, j, k])
             mi = images[flat_idx, 0]
@@ -476,7 +481,6 @@ def refine_fast_neargrid(
                             )
                             if labels[ni, nj, nk] > 0:
                                 refinement_mask[ni, nj, nk] = True
-                                labels[ni, nj, nk] = -abs(labels[ni, nj, nk])
                     labels[i, j, k] = -current_label
                     images[flat_idx, 0] = wi
                     images[flat_idx, 1] = wj
@@ -522,7 +526,7 @@ def refine_fast_neargrid(
                     if path_buf[p_idx] == new_idx:
                         in_path = True
                         break
-                if in_path or abs(labels[ni, nj, nk]) == vacuum_label:
+                if in_path or labels[ni, nj, nk] == vacuum_label:
                     _, _, _, ni, nj, nk, si, sj, sk = get_best_neighbor_with_shift(
                         data=data,
                         i=ii,

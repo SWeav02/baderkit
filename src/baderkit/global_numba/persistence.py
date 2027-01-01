@@ -217,12 +217,9 @@ def group_by_low_approx_persistence(
             ):
                 continue
 
-            # get neighbor frac coords
-            neigh_frac = np.array((ni, nj, nk), dtype=np.float64) / shape
-
-            # wrap frac to be as close to our point as possible
-            neigh_frac += ext_frac - neigh_frac
-            neigh_vox = (neigh_frac * shape).astype(np.int64)
+            # get unwrapped neighbor voxel and frac coords relative to ext_vox
+            neigh_vox = np.array((i + si, j + sj, k + sk), dtype=np.int64)
+            neigh_frac = neigh_vox.astype(np.float64) / shape
 
             # get the value these extrema connect at
             n_points = max(int(round(dist * 20)), 5)
@@ -898,12 +895,9 @@ def group_saddles_by_low_approx_persistence(
             ):
                 continue
 
-            # get neighbor frac coords
-            neigh_frac = np.array((ni, nj, nk), dtype=np.float64) / shape
-
-            # wrap frac to be as close to our point as possible
-            neigh_frac += frac - neigh_frac
-            neigh_vox = (neigh_frac * shape).astype(np.int64)
+            # get unwrapped neighbor voxel and frac coords relative to saddle_vox
+            neigh_vox = np.array((i + si, j + sj, k + sk), dtype=np.int64)
+            neigh_frac = neigh_vox.astype(np.float64) / shape
 
             # get the value these saddles connect at
             n_points = max(int(round(dist * 20)), 5)

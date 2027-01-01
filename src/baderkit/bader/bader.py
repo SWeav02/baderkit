@@ -1483,9 +1483,14 @@ class Bader(BaseAnalysis):
         saddle_connections = saddle_connections[important]
 
         saddle_vox = np.round(refined_coords).astype(np.int64) % shape
+        if len(saddle_vox) > 0:
+            saddle_vox, unique_indices = np.unique(
+                saddle_vox, axis=0, return_index=True
+            )
+            saddle_connections = saddle_connections[unique_indices]
         saddle_mask[:] = False
-        saddle_mask[saddle_vox[:, 0], saddle_vox[:, 1], saddle_vox[:, 2]] = True
-        saddle_vox = np.argwhere(saddle_mask)
+        if len(saddle_vox) > 0:
+            saddle_mask[saddle_vox[:, 0], saddle_vox[:, 1], saddle_vox[:, 2]] = True
 
         important = remove_low_persistence_saddles(
             data=self.reference_grid.total,
