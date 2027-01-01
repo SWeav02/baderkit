@@ -7,15 +7,10 @@ from scipy.spatial import Voronoi, cKDTree
 def generate_supercell(frac_coords, lattice):
     """Generate 3x3x3 periodic images."""
     shifts = np.array(
-        [[i, j, k] for i in [-1, 0, 1] for j in [-1, 0, 1] for k in [-1, 0, 1]]
+        [[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
+        dtype=np.float64,
     )
-
-    images = []
-    for shift in shifts:
-        shifted = frac_coords + shift
-        images.append(shifted @ lattice)
-
-    return np.vstack(images)
+    return ((frac_coords[None, :, :] + shifts[:, None, :]) @ lattice).reshape(-1, 3)
 
 
 def wrap_to_unit_cell(cart_coords, lattice):
@@ -34,7 +29,6 @@ def largest_empty_sphere(lattice, frac_coords):
         max_dist: radius of largest empty sphere
         best_point: Cartesian coordinates of that point
     """
-
     # Step 1: central + neighbors
     all_points = generate_supercell(frac_coords, lattice)
 
@@ -44,19 +38,10 @@ def largest_empty_sphere(lattice, frac_coords):
     # Step 3: KDTree for nearest neighbor queries
     tree = cKDTree(all_points)
 
-    max_dist = -1
-    best_point = None
+    # Step 4: vectorized wrap + query for all Voronoi vertices
+    inv_lat = np.linalg.inv(lattice)
+    wrapped = ((vor.vertices @ inv_lat) % 1.0) @ lattice
+    dists, _ = tree.query(wrapped)
 
-    # Step 4: loop over Voronoi vertices
-    for v in vor.vertices:
-        # Wrap into unit cell
-        v_wrapped = wrap_to_unit_cell(v, lattice)
-
-        # Distance to nearest lattice point
-        dist, _ = tree.query(v_wrapped)
-
-        if dist > max_dist:
-            max_dist = dist
-            best_point = v_wrapped
-
-    return max_dist, best_point
+    best_idx = int(np.argmax(dists))
+    return float(dists[best_idx]), wrapped[best_idx]

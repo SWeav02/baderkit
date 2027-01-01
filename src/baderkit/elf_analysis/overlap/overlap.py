@@ -8,6 +8,7 @@ from numpy.typing import NDArray
 
 from baderkit.bader.bader import Bader
 from baderkit.elf_analysis.base_elf_analysis import BaseElfAnalysis
+from baderkit.global_numba.basic import get_lowest_uint
 from baderkit.global_numba.coord_env import is_along_bond_all
 from baderkit.toolkit import Grid, Structure
 
@@ -16,6 +17,7 @@ from .overlap_numba import (
     get_atom_shell_groups,
     get_overlap_charge_volume,
     get_overlap_fractions,
+    get_overlap_labels,
     get_overlap_table,
 )
 
@@ -68,7 +70,6 @@ class BasinOverlap(BaseElfAnalysis):
         "volume_bond_fractions",
         "qtaim_overlap_fractions",
         "qtaim_overlap_volume_fractions",
-        "along_bond",
         "atom_access_sets",
         "atom_access_electron_numbers",
         "atom_shell_groups",
@@ -327,7 +328,19 @@ class BasinOverlap(BaseElfAnalysis):
 
         """
         if self._overlap_labels is None:
-            self._get_overlap_charges_volumes()
+            num_atoms = len(self.reference_grid.structure)
+            num_local = len(self.local_maxima_frac)
+            dtype = get_lowest_uint(len(self.overlap_table))
+            self._overlap_labels = get_overlap_labels(
+                unique_overlaps=self.overlap_table,
+                atom_labels=self.qtaim_bader.atom_labels,
+                atom_images=self.qtaim_bader.atom_images,
+                local_labels=self.local_bader.maxima_basin_labels,
+                local_images=self.local_bader.maxima_basin_images,
+                num_atoms=num_atoms,
+                num_local=num_local,
+                dtype=dtype,
+            )
         return self._overlap_labels
 
     @property
@@ -504,21 +517,21 @@ class BasinOverlap(BaseElfAnalysis):
         """
         if self._attractor_depths is None:
             bader = self.local_bader
+            n_max = len(bader.maxima_frac)
+            max_vals = bader.maxima_ref_values
             saddles = bader.saddle2_connections[:, :2]
             saddle_vals = bader.saddle2_ref_values
-            depths = []
-            for i in range(len(bader.maxima_frac)):
-                max_val = bader.maxima_ref_values[i]
-                indices = np.where(
-                    ((saddles[:, 0] == i) | (saddles[:, 1] == i))
-                    & (saddle_vals < max_val)
-                )[0]
-                if len(indices) > 0:
-                    best = max_val - np.max(saddle_vals[indices])
-                else:
-                    best = None
-                depths.append(best)
-            self._attractor_depths = np.array(depths, dtype=np.float64)
+            best_saddle = np.full(n_max, -np.inf, dtype=np.float64)
+            for s_idx in range(len(saddles)):
+                sv = saddle_vals[s_idx]
+                a = int(saddles[s_idx, 0])
+                b = int(saddles[s_idx, 1])
+                if a < n_max and sv < max_vals[a] and sv > best_saddle[a]:
+                    best_saddle[a] = sv
+                if b < n_max and sv < max_vals[b] and sv > best_saddle[b]:
+                    best_saddle[b] = sv
+            depths = np.where(np.isfinite(best_saddle), max_vals - best_saddle, np.nan)
+            self._attractor_depths = depths
         return self._attractor_depths
 
     @property
@@ -841,11 +854,7 @@ class BasinOverlap(BaseElfAnalysis):
         self._overlap_table = overlap_table
 
     def _get_overlap_charges_volumes(self):
-        (
-            self._overlap_charges,
-            self._overlap_volumes,
-            self._overlap_labels,
-        ) = get_overlap_charge_volume(
+        self._overlap_charges, self._overlap_volumes = get_overlap_charge_volume(
             unique_overlaps=self.overlap_table,
             atom_labels=self.qtaim_bader.atom_labels,  # Bader Atoms
             atom_images=self.qtaim_bader.atom_images,
@@ -853,6 +862,8 @@ class BasinOverlap(BaseElfAnalysis):
             local_images=self.local_bader.maxima_basin_images,  # ELF basins
             charge_data=self.total_charge_grid.total,
             cell_volume=self.structure.volume,
+            num_atoms=len(self.reference_grid.structure),
+            num_local=len(self.local_maxima_frac),
         )
 
     def _get_overlap_fractions(self):
@@ -890,9 +901,8 @@ class BasinOverlap(BaseElfAnalysis):
                 local_indices = local_overlap[shell][:, 0].astype(int)
 
                 # add charges
-                local_basins = local_overlap[:, 0][shell].astype(int)
                 shell_charges[shell_idx] = self.local_bader.basin_charges[
-                    local_basins
+                    local_indices
                 ].sum()
 
                 # BUGFIX: If there is only one basin in a shell, we base whether it is

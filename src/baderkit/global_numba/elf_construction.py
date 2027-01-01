@@ -1,60 +1,33 @@
 import numpy as np
-from scipy.fft import fftn, ifftn
+from scipy.fft import irfftn, rfftn
 
 from baderkit.toolkit.grid import Grid
 
 
-def get_gradient_fft(
-    rho,
-    lattice,
-):
-    """Calculate gradient via fft"""
-    recip_lattice = 2 * np.pi * np.linalg.inv(lattice).T
-
-    nx, ny, nz = rho.shape
-    kx = np.fft.fftfreq(nx, d=1.0 / nx)
-    ky = np.fft.fftfreq(ny, d=1.0 / ny)
-    kz = np.fft.fftfreq(nz, d=1.0 / nz)
-
-    Kx, Ky, Kz = np.meshgrid(kx, ky, kz, indexing="ij")
-
-    # Mapping to Cartesian G-vectors
-    Gx = Kx * recip_lattice[0, 0] + Ky * recip_lattice[1, 0] + Kz * recip_lattice[2, 0]
-    Gy = Kx * recip_lattice[0, 1] + Ky * recip_lattice[1, 1] + Kz * recip_lattice[2, 1]
-    Gz = Kx * recip_lattice[0, 2] + Ky * recip_lattice[1, 2] + Kz * recip_lattice[2, 2]
-
-    rho_g = fftn(rho)
-
-    # Compute Cartesian gradients
-    gx = np.real(ifftn(1j * Gx * rho_g))
-    gy = np.real(ifftn(1j * Gy * rho_g))
-    gz = np.real(ifftn(1j * Gz * rho_g))
-
-    return gx**2 + gy**2 + gz**2
-
-
 def get_derivatives_fft(rho, lattice):
+    """Calculate squared gradient magnitude and Laplacian via real-to-complex 3D FFT."""
     reciprocal = 2.0 * np.pi * np.linalg.inv(lattice).T
 
     nx, ny, nz = rho.shape
-    kx = np.fft.fftfreq(nx, d=1.0 / nx)
-    ky = np.fft.fftfreq(ny, d=1.0 / ny)
-    kz = np.fft.fftfreq(nz, d=1.0 / nz)
+    kx = np.fft.fftfreq(nx, d=1.0 / nx)[:, None, None]
+    ky = np.fft.fftfreq(ny, d=1.0 / ny)[None, :, None]
+    kz = np.fft.rfftfreq(nz, d=1.0 / nz)[None, None, :]
 
-    K = np.stack(np.meshgrid(kx, ky, kz, indexing="ij"), axis=-1)
-    G = K @ reciprocal
+    rho_g = rfftn(rho, workers=-1)
+    rshape = rho_g.shape
+    buf = np.empty(rshape, dtype=rho_g.dtype)
+    g2_buf = np.zeros(rshape, dtype=np.float64)
 
-    Gx, Gy, Gz = G[..., 0], G[..., 1], G[..., 2]
-    G2 = Gx**2 + Gy**2 + Gz**2
+    grad_sq = np.zeros((nx, ny, nz), dtype=np.float64)
+    for c in range(3):
+        gc = kx * reciprocal[0, c] + ky * reciprocal[1, c] + kz * reciprocal[2, c]
+        g2_buf += gc * gc
+        np.multiply(rho_g, 1j * gc, out=buf)
+        comp = irfftn(buf, s=(nx, ny, nz), workers=-1)
+        grad_sq += comp * comp
 
-    rho_g = fftn(rho)
-
-    gx = ifftn(1j * Gx * rho_g).real
-    gy = ifftn(1j * Gy * rho_g).real
-    gz = ifftn(1j * Gz * rho_g).real
-    grad_sq = gx**2 + gy**2 + gz**2
-
-    laplacian = ifftn(-G2 * rho_g).real
+    np.multiply(rho_g, -g2_buf, out=buf)
+    laplacian = irfftn(buf, s=(nx, ny, nz), workers=-1)
 
     return grad_sq, laplacian
 
@@ -75,7 +48,7 @@ def calculate_elf_qe(
 
     tau_corr = laplacian / 2
 
-    tau_bos = (1 / 4) * (grad_rho_sq / rho)
+    tau_bos = 0.25 * (grad_rho_sq / rho)
 
     if not spin:
         dh = 0.2 / pi_sq * (3 * pi_sq * rho) ** (5.0 / 3.0)
@@ -87,8 +60,7 @@ def calculate_elf_qe(
     D = (tau + tau_corr - tau_bos) / np.maximum(dh, 1e-08)
 
     # ELF = 1 / (1 + d^2)
-    elf = 1.0 / (1.0 + D**2)
-    return elf
+    return 1.0 / (1.0 + D * D)
 
 
 def compute_elf_from_grid(
@@ -108,8 +80,8 @@ def compute_elf_from_grid(
     volume_bohr3 = abs(np.linalg.det(lattice_bohr))
 
     # convert to charge density in a.u.
-    rho = charge_grid.total / (volume_bohr3)
-    tau = ked_grid.total / (volume_bohr3)
+    rho = charge_grid.total / volume_bohr3
+    tau = ked_grid.total / volume_bohr3
 
     # calculate elf
     elf = calculate_elf_qe(rho=rho, tau=tau, lattice=lattice_bohr, spin=spin)

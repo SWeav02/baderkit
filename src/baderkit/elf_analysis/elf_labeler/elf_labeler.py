@@ -369,8 +369,11 @@ class ElfLabeler(BaseElfAnalysis):
 
         """
         if self._type_basin_labels is None:
+            from baderkit.global_numba.basic import get_lowest_uint
+
             types, inverse = np.unique(self.basin_types, return_inverse=True)
-            inverse = np.append(inverse, len(self.maxima_frac))
+            dtype = get_lowest_uint(len(self.maxima_frac))
+            inverse = np.append(inverse, len(self.maxima_frac)).astype(dtype)
             self._type_basin_labels = inverse[self.elf_bader.maxima_basin_labels]
         return self._type_basin_labels
 
@@ -464,12 +467,9 @@ class ElfLabeler(BaseElfAnalysis):
 
         if self._basin_atom_dists is None:
             dists = get_core_dists(
-                labels=self.elf_bader.maxima_basin_labels,
                 basin_frac_coords=self.elf_bader.maxima_frac,
                 atom_frac_coords=self.elf_bader.structure.frac_coords,
                 matrix=self.reference_grid.matrix,
-                nna_indices=self.nna_indices,
-                core_basins=self.overlap.core_basins,
                 volume_bond_fracs=self.overlap.volume_bond_fractions,
             )
             self._basin_atom_dists = dists

@@ -9,7 +9,7 @@ from numpy.typing import NDArray
 ###############################################################################
 
 
-@njit(fastmath=True, cache=True)
+@njit(fastmath=True, inline="always", cache=True)
 def get_plane_dist(
     point: NDArray,
     plane_equation: NDArray,
@@ -57,117 +57,116 @@ def get_planes_on_surface(
     return important_planes
 
 
-@njit(parallel=True, cache=True)
-def get_neighs_in_planes(
-    site_indices,
-    site_plane_points,
-    site_plane_vectors,
-    possible_site_indices,
-    possible_neigh_coords,
-):
-
-    # create an array to track which points sit in the planes
-    important = np.ones(len(possible_site_indices), dtype=np.bool_)
-
-    # Get the range of indices for each site's planes
-    plane_ranges = np.where(site_indices[1:] != site_indices[:-1])[0] + 1
-    plane_ranges = np.insert(
-        plane_ranges, np.array((0, len(plane_ranges))), np.array((0, len(site_indices)))
-    )
-
-    # get a map from site index to plane ranges
-    plane_map = np.empty(site_indices.max(), dtype=np.int64)
-    plane_map[site_indices] = np.arange(len(site_indices))
-
-    # check each neighbor against the corresponding sites voronoi surface
-    for pair_idx in prange(len(possible_site_indices)):
-        site_index = possible_site_indices[pair_idx]
-        neigh_coords = possible_neigh_coords[pair_idx]
-        # iterate over planes in site
-        low_bound = plane_ranges[plane_map[site_index]]
-        upper_bound = plane_ranges[plane_map[site_index] + 1]
-        for plane_idx in range(low_bound, upper_bound):
-            plane_point = site_plane_points[plane_idx]
-            plane_vector = site_plane_vectors[plane_idx]
-            # calculate distance from plane
-            dist = get_plane_dist(neigh_coords, plane_vector, plane_point)
-            if dist < 0.0:
-                important[pair_idx] = False
-                break
-    return important
-
-
 @njit(cache=True)
 def cube_fraction_under_plane(plane_vector, d):
     """
     Calculates the volume of the intersection of a unit cube [0,1]^3
-    and the halfspace a*x + b*y + c*z + d <= 0.
-
-    Args:
-        plane_vector (tuple/list): Normal vector (a, b, c).
-        d (float): Threshold value.
+    and the halfspace a*x + b*y + c*z + d <= 0 using pure scalar math.
     """
-    # flip d to transform convention: a*x <= -d
     d = -d
+    a = plane_vector[0]
+    b = plane_vector[1]
+    c = plane_vector[2]
 
-    # Normalize so all a_i >= 0 using cube symmetry
-    # If a_i is negative, substitute x_i = (1 - x_i'), flipping the axis
-    # also collect our nonzero coeffs and the denomenator
+    if a < 0.0:
+        a = -a
+        d += a
+    if b < 0.0:
+        b = -b
+        d += b
+    if c < 0.0:
+        c = -c
+        d += c
 
-    # copy plane vector to avoid overwrite
-    plane_vector = plane_vector.copy()
-
-    coeffs = []
-    denom = 1.0
+    c0 = 0.0
+    c1 = 0.0
+    c2 = 0.0
     n = 0
-    for i in range(3):
-        if plane_vector[i] < 0:
-            # flip sign and transform d
-            plane_vector[i] = -plane_vector[i]
-            d = d + plane_vector[i]
-
-    # NOTE: Must be done after to ensure proper d sign
-    for i in range(3):
-        if plane_vector[i] == 0:
-            if d < 0:
-                return 0.0  # Plane is completely outside cube
+    denom = 1.0
+    if a == 0.0:
+        if d < 0.0:
+            return 0.0
+    else:
+        c0 = a
+        n = 1
+        denom = a
+    if b == 0.0:
+        if d < 0.0:
+            return 0.0
+    else:
+        if n == 0:
+            c0 = b
+            n = 1
+            denom = b
         else:
-            coeffs.append(plane_vector[i])
-            n += 1
-            denom *= n * plane_vector[i]
+            c1 = b
+            n = 2
+            denom *= 2.0 * b
+    if c == 0.0:
+        if d < 0.0:
+            return 0.0
+    else:
+        if n == 0:
+            c0 = c
+            n = 1
+            denom = c
+        elif n == 1:
+            c1 = c
+            n = 2
+            denom *= 2.0 * c
+        else:
+            c2 = c
+            n = 3
+            denom *= 3.0 * c
 
     if n == 0:
-        return 1.0 if d <= 0 else 0.0
-
-    # 2. Universal n-dimensional intersection formula
-    # Formula: (1 / (n! * prod(a_i))) * sum over vertices v: (-1)^|v| * (t - a·v)_+^n
+        return 1.0 if d <= 0.0 else 0.0
 
     volume = 0.0
-    # Iterate through all 2^n vertices of the reduced-dimension cube
-    # construct iteration for n coeffs
-    out = np.empty((1 << n, n), dtype=np.int8)
-    for i in range(1 << n):
-        for j in range(n):
-            out[i, j] = (i >> (n - 1 - j)) & 1
-
-    for v in out:
-        dot = 0
-        for i, j in zip(v, coeffs):
-            dot += i * j
-        hamming_weight = np.sum(v)
-
-        # Positive part operator (t - a·v)_+^n
-        term_base = d - dot
-        if term_base > 0:
-            term = term_base**n
-            if hamming_weight % 2 == 1:
-                volume -= term
-            else:
-                volume += term
+    if n == 1:
+        if d > 0.0:
+            volume += d
+        t = d - c0
+        if t > 0.0:
+            volume -= t
+    elif n == 2:
+        if d > 0.0:
+            volume += d * d
+        t = d - c0
+        if t > 0.0:
+            volume -= t * t
+        t = d - c1
+        if t > 0.0:
+            volume -= t * t
+        t = d - c0 - c1
+        if t > 0.0:
+            volume += t * t
+    else:
+        if d > 0.0:
+            volume += d * d * d
+        t = d - c0
+        if t > 0.0:
+            volume -= t * t * t
+        t = d - c1
+        if t > 0.0:
+            volume -= t * t * t
+        t = d - c2
+        if t > 0.0:
+            volume -= t * t * t
+        t = d - c0 - c1
+        if t > 0.0:
+            volume += t * t * t
+        t = d - c0 - c2
+        if t > 0.0:
+            volume += t * t * t
+        t = d - c1 - c2
+        if t > 0.0:
+            volume += t * t * t
+        t = d - c0 - c1 - c2
+        if t > 0.0:
+            volume -= t * t * t
 
     volume /= denom
-
-    # clamp for stability
     return min(1.0, max(0.0, abs(round(volume, 12))))
 
 
@@ -226,18 +225,12 @@ def get_cell_wrapped_voronoi(plane_points, plane_vectors, site_indices, tol=1e-1
                 discard_planes[all_plane_idx] = True
 
             else:
-                # this might be an important plane so we save it
+                # Reuse already-computed volume (avoids duplicate cube_fraction call)
                 all_site_indices[all_plane_idx] = site_idx
                 all_transforms[all_plane_idx] = trans_idx
                 all_plane_points[all_plane_idx] = trans_point
                 all_plane_vectors[all_plane_idx] = vector
-                # we also go ahead and calculate the portion of the unit cell
-                # that lies under this plane as we've already gone to the trouble
-                # of calculating distances to each vertex.
-                all_plane_volumes[all_plane_idx] = cube_fraction_under_plane(
-                    vector,
-                    d,
-                )
+                all_plane_volumes[all_plane_idx] = volume
 
     # Next we loop over again to remove any planes whose entire transformation is
     # lost
@@ -276,19 +269,22 @@ def find_site_in_tol(
     site_coords,
     tol,
 ):
-    # get distance to each chunked coord
-    diffs = chunked_coords - site_coords
-    # Match wrapped coord to site
+    sx = site_coords[0]
+    sy = site_coords[1]
+    sz = site_coords[2]
+    tol_sq = tol * tol
     index = -1
-    best_dist = np.inf
+    best_dist_sq = np.inf
     in_tol = False
-    for j, diff in enumerate(diffs):
-
-        dist = np.linalg.norm(diff)
-        if dist < best_dist:
-            best_dist = dist
+    for j in range(chunked_coords.shape[0]):
+        dx = chunked_coords[j, 0] - sx
+        dy = chunked_coords[j, 1] - sy
+        dz = chunked_coords[j, 2] - sz
+        dist_sq = dx * dx + dy * dy + dz * dz
+        if dist_sq < best_dist_sq:
+            best_dist_sq = dist_sq
             index = j
-        if dist < tol:
+        if dist_sq < tol_sq:
             in_tol = True
 
     return index, in_tol
@@ -415,34 +411,28 @@ def get_canonical_bonds(
     symm_op_mask = np.zeros(
         (len(unique_sites), len(translation_vectors)), dtype=np.bool_
     )
-    all_in_tol = True
+    n_failed = 0
     for unique_idx in prange(len(unique_sites)):
         site_idx = unique_sites[unique_idx]
         equiv_idx = equivalent_atoms[site_idx]
         site_coords = all_frac_coords[site_idx]
-        for op_idx, (matrix, vector) in enumerate(
-            zip(rotation_matrices, translation_vectors)
-        ):
+        for op_idx in range(len(translation_vectors)):
+            matrix = rotation_matrices[op_idx]
+            vector = translation_vectors[op_idx]
             trans_site_coords = matrix @ site_coords + vector
-            # wrap into cell
             trans_site_coords %= 1
-
-            # convert to voxels
             trans_site_coords *= shape
-
-            # get index after operation
             new_idx, in_tol = find_site_in_tol(
                 chunked_coords,
                 trans_site_coords,
                 tol,
             )
             if not in_tol:
-                all_in_tol = False
-            # if this is the lowest equivalent atom, we will include this operation
+                n_failed += 1
             if new_idx == equiv_idx:
                 symm_op_mask[unique_idx, op_idx] = True
 
-    if not all_in_tol:
+    if n_failed > 0:
         print("WARNING: Bond symmetry is unstable. Check results with care.")
     # create an array to store canonical bonds
     canonical_bonds = np.empty((len(site_indices), 7), dtype=np.int64)
@@ -498,7 +488,7 @@ def generate_symmetric_bonds(
 
     chunked_coords = np.round(all_frac_coords * shape).astype(np.int64)
 
-    all_in_tol = True
+    n_failed = 0
     for pair_idx in prange(len(site_indices)):
         site_idx = site_indices[pair_idx]
         neigh_idx = neigh_indices[pair_idx]
@@ -508,21 +498,15 @@ def generate_symmetric_bonds(
 
         frac = fracs[pair_idx]
 
-        # apply each transformation
         bond_idx = pair_idx * n_transforms
-        for trans_idx, (matrix, vector) in enumerate(
-            zip(rotation_matrices, translation_vectors)
-        ):
+        for trans_idx in range(n_transforms):
+            matrix = rotation_matrices[trans_idx]
+            vector = translation_vectors[trans_idx]
             trans_site_coord = matrix @ site_coord + vector
             trans_neigh_coord = matrix @ neigh_coord + vector
 
-            # get image of new site
             site_image = np.floor(trans_site_coord).astype(np.int64)
-
-            # move site and get index
-            test_trans_site_coord = trans_site_coord - site_image
-
-            test_trans_site_coord *= shape
+            test_trans_site_coord = (trans_site_coord - site_image) * shape
 
             site_idx, in_tol = find_site_in_tol(
                 chunked_coords=chunked_coords,
@@ -530,16 +514,11 @@ def generate_symmetric_bonds(
                 tol=tol,
             )
             if not in_tol:
-                all_in_tol = False
+                n_failed += 1
 
-            # do the same for the neighbor after shifting it
             trans_neigh_coord = trans_neigh_coord - site_image
-
-            # get neigh image
             neigh_image = np.floor(trans_neigh_coord).astype(np.int64)
-            # wrap neigh
-            test_trans_neigh_coord = trans_neigh_coord - neigh_image
-            test_trans_neigh_coord *= shape
+            test_trans_neigh_coord = (trans_neigh_coord - neigh_image) * shape
 
             neigh_idx, in_tol = find_site_in_tol(
                 chunked_coords=chunked_coords,
@@ -547,27 +526,17 @@ def generate_symmetric_bonds(
                 tol=tol,
             )
             if not in_tol:
-                all_in_tol = False
+                n_failed += 1
 
-            # get the exact site/neigh coords
             trans_site_coord = all_frac_coords[site_idx]
             trans_neigh_coord = all_frac_coords[neigh_idx] + neigh_image
-
-            # calculate the exact plane vector and point for this neighbor. This
-            # can be slightly different if atoms aren't at exact positions
-            plane_vector = trans_neigh_coord - trans_site_coord
-
-            # get fractional vector
-            plane_vector *= frac
-            # calculate radius and dist
+            plane_vector = (trans_neigh_coord - trans_site_coord) * frac
             cart_vector = plane_vector @ frac2cart
-            dist = np.linalg.norm(cart_vector)
             radius = np.linalg.norm(cart_vector)
+            dist = radius
 
-            # get plane equation
             plane_point = plane_vector + trans_site_coord
             plane_vector = plane_vector / np.linalg.norm(plane_vector)
-            # set plane equation
             all_bonds[bond_idx, 0] = site_idx
             all_bonds[bond_idx, 1] = neigh_idx
             all_bonds[bond_idx, 2] = radius
@@ -577,7 +546,7 @@ def generate_symmetric_bonds(
             all_bonds[bond_idx, 8:11] = plane_vector
             all_bonds[bond_idx, 11:] = trans_neigh_coord
             bond_idx += 1
-    if not all_in_tol:
+    if n_failed > 0:
         print("WARNING: Bond symmetry is unstable. Check results with care.")
 
     return np.round(all_bonds, 12)

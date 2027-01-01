@@ -1,11 +1,9 @@
 # -*- coding: utf-8 -*-
 
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
-from pymatgen.analysis.local_env import CrystalNN
-from scipy.spatial import HalfspaceIntersection
 
 from baderkit.elf_analysis.base_elf_analysis import BaseElfAnalysis
 from baderkit.elf_analysis.elf_labeler.elf_labeler import ElfLabeler
@@ -20,6 +18,9 @@ from baderkit.toolkit import Grid, Structure
 from .elf_radii_numba import (
     get_all_atom_elf_radii,
 )
+
+if TYPE_CHECKING:
+    from pymatgen.analysis.local_env import CrystalNN
 
 Self = TypeVar("Self", bound="ElfRadii")
 
@@ -124,6 +125,8 @@ class ElfRadii(BaseElfAnalysis):
         self._include_nnas = include_nnas
 
         if cnn_kwargs is not None:
+            from pymatgen.analysis.local_env import CrystalNN
+
             self._use_cnn = True
             self._cnn_kwargs = cnn_kwargs
             self._cnn = CrystalNN(**cnn_kwargs)
@@ -178,6 +181,8 @@ class ElfRadii(BaseElfAnalysis):
     @cnn_kwargs.setter
     def cnn_kwargs(self, value: dict | None):
         if value is not None:
+            from pymatgen.analysis.local_env import CrystalNN
+
             self._cnn_kwargs = value
             self._cnn = CrystalNN(**value)
             self._use_cnn = True
@@ -300,7 +305,7 @@ class ElfRadii(BaseElfAnalysis):
         return self._label_atom_map
 
     @property
-    def cnn(self) -> CrystalNN:
+    def cnn(self) -> "CrystalNN":
         """
 
         Returns
@@ -576,42 +581,6 @@ class ElfRadii(BaseElfAnalysis):
 
         return neigh_indices, neigh_images, pair_dists
 
-    def _get_plane_points_vectors(
-        self,
-        site_coords: NDArray,
-        neigh_coords: NDArray,
-        fracs: NDArray,
-    ):
-        """
-        Calculates the plane points/vectors along an atomic bond
-
-        Parameters
-        ----------
-        site_coords : NDArray
-            The fractional coordinates of the first site in the bond.
-        neigh_coords : NDArray
-            The fractional coordinates of the second site in the bond.
-        fracs : NDArray
-            The fraction radius.
-
-        Returns
-        -------
-        plane_points : NDArray[float]
-            A point on the plane.
-        plane_vectors : NDArray[float]
-            The vector from the first atom to the second.
-
-        """
-        # calculate vectors from sites to neighs
-        plane_vectors = neigh_coords - site_coords
-
-        # calculate points on each plane
-        plane_points = site_coords + (plane_vectors.T * fracs).T
-        # normalize vectors
-        magnitudes = np.linalg.norm(plane_vectors, axis=1, keepdims=True)
-        plane_vectors /= magnitudes
-        return plane_points, plane_vectors
-
     def _get_plane_equations(
         self,
         site_coord,
@@ -782,6 +751,8 @@ class ElfRadii(BaseElfAnalysis):
         # for that atom
         important_plane_mask = np.zeros(len(site_indices), dtype=np.bool_)
 
+        from scipy.spatial import HalfspaceIntersection
+
         # for each unique atom, get the planes making up the voronoi surface using
         # scipy's HalfspaceIntersection combined with convexHull
         for unique_idx, site_idx in enumerate(unique_atoms):
@@ -862,6 +833,8 @@ class ElfRadii(BaseElfAnalysis):
         # NOTE: This is distinct from the optional cnn provided by the
         # user and is exclusively geometric to ensure a closed surface
         if self.cnn is None:
+            from pymatgen.analysis.local_env import CrystalNN
+
             cnn = CrystalNN(
                 weighted_cn=True,
                 distance_cutoffs=None,
@@ -875,20 +848,21 @@ class ElfRadii(BaseElfAnalysis):
         equivalent_atoms = self.structure.equivalent_atoms
         unique_atoms = np.unique(equivalent_atoms)
 
-        # get symmetry operations. convert to c contiguous for speed in numba
+        # Pack symmetry operations into contiguous arrays (avoids Numba reflected lists)
         symm_ops = self.structure.spacegroup_analyzer.get_symmetry_operations(
             cartesian=False
         )
-        rotation_matrices = [np.ascontiguousarray(i.rotation_matrix) for i in symm_ops]
-        translation_vectors = [
-            np.ascontiguousarray(i.translation_vector) for i in symm_ops
+        rotation_matrices = np.ascontiguousarray(
+            [op.rotation_matrix for op in symm_ops], dtype=np.float64
+        )
+        translation_vectors = np.ascontiguousarray(
+            [op.translation_vector for op in symm_ops], dtype=np.float64
+        )
+
+        # Compute CrystalNN only for symmetry-unique atoms
+        unique_neigh_info = [
+            cnn.get_nn_info(self.structure, int(i)) for i in unique_atoms
         ]
-
-        # get neighbors
-        neigh_info = cnn.get_all_nn_info(self.structure)
-
-        # get neighbor info for unique atoms
-        unique_neigh_info = [neigh_info[i] for i in unique_atoms]
 
         # convert cnn output to array representation
         neigh_indices, neigh_images, pair_dists = self._get_neigh_info_from_cnn(
@@ -951,7 +925,6 @@ class ElfRadii(BaseElfAnalysis):
         unique_site_indices = site_indices[indices]
         unique_neigh_indices = neigh_indices[indices]
         unique_neigh_images = neigh_images[indices]
-        unique_neigh_coords = neigh_coords[indices]
         unique_pair_dists = pair_dists[indices]
         is_reverse = reversed_mask[indices]
 

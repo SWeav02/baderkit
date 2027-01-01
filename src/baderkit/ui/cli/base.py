@@ -12,7 +12,7 @@ import typer
 
 from baderkit.bader.methods import BaderMethod
 from baderkit.elf_analysis.badelf.methods import BadelfMethod
-from baderkit.global_numba.file_parsers import Format
+from baderkit.toolkit.formats import Format
 
 baderkit_app = typer.Typer(rich_markup_mode="markdown")
 
@@ -22,7 +22,21 @@ def base_command():
     """
     This is the base command that all baderkit commands stem from
     """
-    pass
+    if not logging.getLogger().handlers:
+        from rich.logging import RichHandler
+
+        logging.basicConfig(
+            format="%(message)s",
+            level=logging.INFO,
+            datefmt="%Y-%m-%d %H:%M:%S",
+            handlers=[
+                RichHandler(
+                    show_path=False,
+                    markup=True,
+                    rich_tracebacks=True,
+                )
+            ],
+        )
 
 
 @baderkit_app.command()
@@ -86,7 +100,8 @@ def bader(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BaderMethod = typer.Option(
@@ -213,7 +228,8 @@ def badelf(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BadelfMethod = typer.Option(
@@ -304,7 +320,8 @@ def label(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BaderMethod = typer.Option(
@@ -375,7 +392,8 @@ def overlap(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BaderMethod = typer.Option(
@@ -422,7 +440,8 @@ def radii(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BaderMethod = typer.Option(

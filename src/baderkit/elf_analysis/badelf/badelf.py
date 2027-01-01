@@ -2,14 +2,10 @@
 
 import logging
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 import numpy as np
-import pandas as pd
 from numpy.typing import NDArray
-from pymatgen.analysis.local_env import CrystalNN
-from scipy.ndimage import label
-from tqdm import tqdm
 
 from baderkit.bader import Bader
 from baderkit.elf_analysis.base_elf_analysis import BaseElfAnalysis
@@ -22,11 +18,13 @@ from baderkit.global_numba.basins import (
 )
 from baderkit.global_numba.voronoi import get_cell_wrapped_voronoi
 from baderkit.toolkit import Grid, Structure
+from baderkit.toolkit.formats import write_padded_tsv
 
-from .badelf_numba import (
-    get_badelf_assignments,
-)
+from .badelf_numba import get_badelf_assignments, get_elf_dimensionality_numba
 from .methods import BadelfMethod
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 Self = TypeVar("Self", bound="Badelf")
 
@@ -212,6 +210,7 @@ class Badelf(BaseElfAnalysis):
     @partition_method.setter
     def partition_method(self, value: str | BadelfMethod):
         valid_methods = [m.value for m in BadelfMethod]
+        old_method = self._partition_method
         if isinstance(value, BadelfMethod):
             self._partition_method = value
         elif value in BadelfMethod:
@@ -220,7 +219,12 @@ class Badelf(BaseElfAnalysis):
             raise ValueError(
                 f"Invalid method '{value}'. Available options are: {valid_methods}"
             )
-        self._reset_properties()
+        # Preserve expensive cached QTAIM/ELF Bader and Labeler results when
+        # only the partitioning method changes.
+        exclude = ["_bader", "_labeler"]
+        if (old_method == "badelf") == (self._partition_method == "badelf"):
+            exclude.append("_elf_radii")
+        self._reset_properties(exclude_properties=[p.lstrip("_") for p in exclude])
 
     @property
     def shared_feature_splitting_method(self) -> str:
@@ -289,16 +293,7 @@ class Badelf(BaseElfAnalysis):
 
         """
         if self._labeler is None:
-            if self.elf_radii is not None:
-                self._labeler = self.elf_radii.labeler
-            else:
-                self._labeler = ElfLabeler(
-                    charge_grid=self.charge_grid,
-                    total_charge_grid=self.total_charge_grid,
-                    reference_grid=self.reference_grid,
-                    cnn_kwargs=None,
-                    **self._kwargs,
-                )
+            self._labeler = self.elf_radii.labeler
         return self._labeler
 
     @property
@@ -476,6 +471,7 @@ class Badelf(BaseElfAnalysis):
                 (plane_atom_volumes, transforms, site_indices)
             )
             sorted_indices = np.lexsort(combined_sort.T)
+            site_indices = site_indices[sorted_indices]
             transforms = transforms[sorted_indices]
             plane_points = plane_points[sorted_indices]
             plane_vectors = plane_vectors[sorted_indices]
@@ -695,161 +691,6 @@ class Badelf(BaseElfAnalysis):
 
         return [i.value for i in BadelfMethod]
 
-    def _get_zero_flux_assignments(self) -> tuple[NDArray]:
-        """
-        Assign charge from each feature to their associated atoms. For features
-        that have multiple neighbors (e.g. covalent bonds), several options
-        are provided for how to divide the charge to nearby neighbors.
-        If use_electrides is set to True, features with electride like character
-        will be treated as atoms and
-
-        Parameters
-        ----------
-        splitting_method : Literal["equal", "pauling", "dist", "weighted_dist", "nearest"], optional
-            The method used to divide charge and volume of shared features
-            betweeen their coordinating atoms.
-
-                'weighted_dist' (default)
-                    Fraction increases with decreasing distance to each atom. The
-                    fraction is further weighted by the radius of each atom
-                    calculated from the ELF
-                'pauling'
-                    Fraction increases with decreasing pauling electronegativity.
-                    If an atom has no recorded EN a value of 2.2 is used which
-                    may be incorrect in many cases.
-                'equal'
-                    Each neighboring atom receives an equal fraction.
-                'dist'
-                    Fraction increases with decreasing distance to the center
-                    of each atom
-                'nearest'
-                    All charge is assigned to the features nearest atom.
-
-        use_electrides : bool, optional
-            If True, features labeled as bare electrons will be treated as electride
-            atoms. They will receive partial charge from other shared features
-            and their charge/volume will be appended after the atoms'.
-
-        Returns
-        -------
-        tuple[NDArray]
-            Two arrays representing the charges and volumes respectively.
-
-        """
-        structure = self.labeler.nna_structure
-        mapping = self.elf_radii.label_atom_map
-        splitting_method = self.shared_feature_splitting_method
-
-        # create an array to store atom charges and volumes
-        atom_charge = np.zeros(len(structure), dtype=np.float64)
-        atom_volume = np.zeros(len(structure), dtype=np.float64)
-
-        # if using pauling, get all electronegativities
-        if splitting_method == "pauling":
-            pauling_ens = np.array([i.specie.X for i in structure])
-            pauling_ens = np.nan_to_num(pauling_ens, nan=2.2)
-
-        cnn = CrystalNN(
-            distance_cutoffs=None,
-            x_diff_weight=0.0,
-            porous_adjustment=False,
-        )
-
-        for basin_idx in range(len(self.labeler.basin_types)):
-            charge = self.bader.basin_charges[basin_idx]
-            volume = self.bader.basin_volumes[basin_idx]
-            # get atom label
-            label = mapping[basin_idx]
-            # Labels under the structures length belong to a single atom.
-            if label < len(structure):
-                atom_charge[label] += charge
-                atom_volume[label] += volume
-                continue
-            # otherwise, this is a shared basin
-            temp_structure = structure.copy()
-            temp_structure.append("H", coords=self.labeler.maxima_frac[basin_idx])
-            coord_sites = cnn.get_nn(temp_structure, n=len(structure))
-            coord_atoms = [i.index for i in coord_sites]
-
-            # get unique atoms and counts (correction for small cells)
-            unique_atoms, unique_indices, atom_counts = np.unique(
-                coord_atoms, return_index=True, return_counts=True
-            )
-
-            if len(coord_atoms) == 0:
-                # This shouldn't happen, but could if CrystalNN failed
-                # to find neighbors.
-                logging.warning(
-                    f"No neighboring atoms found for feature with index {basin_idx}. Feature assigned to nearest atom."
-                )
-                # assign all charge/volume to the closest atom
-                nearest = np.argmin(temp_structure.distance_matrix[len(structure)])
-                atom_charge[nearest] += charge
-                atom_volume[nearest] += volume
-
-            elif len(coord_atoms) == 1:
-                # all methods will add charge and volume to this atom.
-                # assigning it here potentially avoids divide by zeros for
-                # core features
-                atom_charge[coord_atoms[0]] += charge
-                atom_volume[coord_atoms[0]] += volume
-
-            elif splitting_method == "equal":
-                # evenly split the feature to each neighboring atom
-                atom_charge[unique_atoms] += (charge / len(coord_atoms)) * atom_counts
-                atom_volume[unique_atoms] += (volume / len(coord_atoms)) * atom_counts
-
-            elif splitting_method == "pauling":
-                # get the pauling ens for coordinated atoms
-                ens = pauling_ens[coord_atoms]
-                # normalize to the total en
-                ens /= ens.sum()
-                # get the weights for each unique atom
-                ens = ens[unique_indices]
-                atom_charge[unique_atoms] += charge * ens * atom_counts
-                atom_volume[unique_atoms] += volume * ens * atom_counts
-
-            elif splitting_method == "dist":
-                # get the dist to each coordinated atom
-                all_dists = temp_structure.distance_matrix[len(structure)]
-                dists = all_dists[coord_atoms]
-                # invert and normalize
-                dists = 1 / dists
-                dists /= dists.sum()
-                # add for each atom
-                for coord_idx, atom in enumerate(coord_atoms):
-                    atom_charge[atom] += charge * dists[coord_idx]
-                    atom_volume[atom] += volume * dists[coord_idx]
-
-            elif splitting_method == "weighted_dist":
-                # get the dist to each coordinated atom
-                all_dists = temp_structure.distance_matrix[len(structure)]
-                dists = all_dists[coord_atoms]
-                atom_radii = self.elf_radii.atom_radii[coord_atoms]
-
-                # calculate the weighted contribution to each atom and normalize
-                weight = atom_radii / dists
-                weight /= weight.sum()
-                # add for each atom
-                for coord_idx, atom in enumerate(coord_atoms):
-                    atom_charge[atom] += charge * weight[coord_idx]
-                    atom_volume[atom] += volume * weight[coord_idx]
-
-            elif splitting_method == "nearest":
-                # assign all charge/volume to the closest atom
-                # get the dist to each coordinated atom
-                all_dists = temp_structure.distance_matrix[len(structure)]
-                dists = all_dists[coord_atoms]
-                nearest = np.argmin(dists)
-                atom_charge[nearest] += charge
-                atom_volume[nearest] += volume
-            else:
-                raise ValueError(
-                    f"'{splitting_method}' is not a valid splitting method"
-                )
-
-        return atom_charge.round(10), atom_volume.round(10)
-
     def _get_voxel_assignments(self) -> None:
         """
 
@@ -905,8 +746,10 @@ class Badelf(BaseElfAnalysis):
                     self.structure
                 )
 
-                # get labels at electride sites
-                electride_mask = np.isin(basin_labels, nna_indices)
+                # get labels at electride sites via 1D LUT (avoids full-grid np.isin)
+                electride_lut = np.zeros(num_basins + 1, dtype=np.bool_)
+                electride_lut[nna_indices] = True
+                electride_mask = electride_lut[basin_labels]
                 labels[electride_mask] = label_map[basin_labels[electride_mask]]
             else:
                 electride_mask = np.zeros(labels.shape, dtype=np.bool_)
@@ -964,134 +807,19 @@ class Badelf(BaseElfAnalysis):
         nna_mask: NDArray,
         cutoff: float,
     ) -> int:
-        """
-
-        This algorithm works by checking if the voxels with values above the cutoff
-        are connected to the equivalent voxel in the unit cell one transformation
-        over. This is done primarily using scipy.ndimage.label which determines
-        which voxels are connected. To do this rigorously, the unit cell is repeated
-        to make a (2,2,2) super cell and the connections are checked going from
-        the original unit cell to the unit cells connected at the faces, edges,
-        and corners. If a connection in that direction is found, the total number
-        of connections increases. Dimensionalities of 0,1,2, and 3 are represented
-        by 0,1,4,and 13 connections respectively.
-
-        NOTE: This can be made much faster with numba using an algorithm similar
-        to that used in BaderKit to determine which atoms are surrounded. However,
-        this would require a lot of time.
-
-        Parameters
-        ----------
-        nna_mask : np.array
-            The ELF Grid object with only values associated with nnas.
-        cutoff : float
-            The minimum elf value to consider as a connection.
-
-        Returns
-        -------
-        int
-            The dimensionality at the ELF cutoff.
-
-        """
-        # Remove data below our cutoff
-        mask = nna_mask & (self.reference_grid.total >= cutoff)
-
-        # if we have no features, return 0 immediately
-        if not np.any(mask):
-            return 0
-
-        # get the features that sit in the mask at this value
         feature_indices = self.labeler.nna_structure.frac_coords[len(self.structure) :]
-        feature_indices = (
-            np.round(self.charge_grid.frac_to_grid(feature_indices)).astype(int)
+        feature_indices = np.ascontiguousarray(
+            np.round(self.charge_grid.frac_to_grid(feature_indices)).astype(np.int32)
             % self.reference_grid.shape
         )
-        # only use indices that are not 0
-        feature_indices = [i for i in feature_indices if mask[i[0], i[1], i[2]]]
-
-        # if we have no nna features in the mask, immediately return 0
-        if len(feature_indices) == 0:
-            return 0
-
-        # create a supercell mask and label it
-        supercell_mask = np.tile(mask, [2, 2, 2])
-        labels, num_features = label(supercell_mask, structure=np.ones([3, 3, 3]))
-
-        # We are going to need to translate the above voxels and the entire unit
-        # cell so we create a list of desired transformations
-        transformations = [
-            [0, 0, 0],  # -
-            [1, 0, 0],  # x
-            [0, 1, 0],  # y
-            [0, 0, 1],  # z
-            [1, 1, 0],  # xy
-            [1, 0, 1],  # xz
-            [0, 1, 1],  # yz
-            [1, 1, 1],  # xyz
-        ]
-        transformations = np.array(transformations)
-        transformations = self.charge_grid.frac_to_grid(transformations)
-
-        # The unit cell can be connected to neighboring unit cells in 26 directions.
-        # however, we only need to consider half of these as the others are symmetrical.
-        connections = [
-            # surfaces (3)
-            [0, 1],  # x
-            [0, 2],  # y
-            [0, 3],  # z
-            # edges (6)
-            [0, 4],  # xy
-            [0, 5],  # xz
-            [0, 6],  # yz
-            [3, 1],  # x-z
-            [3, 2],  # y-z
-            [1, 2],  # -xy
-            # corners (4)
-            [0, 7],  # x,y,z
-            [1, 6],  # -x,y,z
-            [2, 5],  # x,-y,z
-            [3, 4],  # x,y,-z
-        ]
-        # Using these connections we can determine the dimensionality of the system.
-        # 1 connection is 1D, 2-4 connections is 2D and 5-13 connections is 3D.
-        # !!! These may need to be updated if I'm wrong. The idea comes from
-        # the fact that the connections should be 1, 4, and 13, but sometimes
-        # voxelation issues result in a connection not working in one direction
-        # while it would in the reverse direction (which isn't possible with
-        # true symmetry). The range accounts for this possibility. The problem
-        # might be if its possible to have for example a 2D connecting structure
-        # with 5 connections. However, I'm pretty sure that immediately causes
-        # an increase to 3D dimensionality.
-        # First we create a list to store potential dimensionalites based off of
-        # each feature. We will take the highest dimensionality.
-        dimensionalities = []
-        for coord in feature_indices:
-            # get the labels at each transformation
-            trans_labels = []
-            for trans in transformations:
-                x, y, z = trans + coord
-                trans_labels.append(labels[x, y, z])
-
-            # count number of connections
-            connections_num = 0
-            for connection in connections:
-                # get the feature label at each voxel
-                label1 = trans_labels[connection[0]]
-                label2 = trans_labels[connection[1]]
-                # If the labels are the same, the unit cell is connected in this
-                # direction
-                if label1 == label2:
-                    connections_num += 1
-            if connections_num == 0:
-                dimensionalities.append(0)
-            elif connections_num == 1:
-                dimensionalities.append(1)
-            elif 1 < connections_num <= 4:
-                dimensionalities.append(2)
-            elif 5 < connections_num <= 13:
-                dimensionalities.append(3)
-
-        return max(dimensionalities)
+        return int(
+            get_elf_dimensionality_numba(
+                elf_data=self.reference_grid.total,
+                nna_mask=nna_mask,
+                feature_indices=feature_indices,
+                cutoff=float(cutoff),
+            )
+        )
 
     def _get_nna_dimensionality(self) -> None:
         """
@@ -1106,19 +834,12 @@ class Badelf(BaseElfAnalysis):
         if self.num_nnas == 0:
             self._all_nna_dims = -1
             self._all_nna_dim_cutoffs = -1
+            return
 
-        ###############################################################################
-        # This section preps an ELF grid that only contains values from the nna
-        # sites and is zero everywhere else.
-        ###############################################################################
-
-        # Create a mask at nnas
-        nna_indices = [
-            i for i in range(len(self.structure), len(self.labeler.nna_structure))
-        ]
-        # NOTE: even if we have shared features, these indices are still correct
-        # so long as the nna sites come first
-        nna_mask = np.isin(self.atom_labels, nna_indices)
+        # Create a mask at nnas using 1D LUT
+        nna_start = len(self.structure)
+        nna_end = len(self.labeler.nna_structure)
+        nna_mask = (self.atom_labels >= nna_start) & (self.atom_labels < nna_end)
 
         #######################################################################
         # This section scans across different cutoffs to determine what dimensionalities
@@ -1142,7 +863,7 @@ class Badelf(BaseElfAnalysis):
             # assume this dimension is not found
             found_dimension = False
             logging.info(f"Refining cutoff for dimension {dimension}")
-            for i in tqdm(amounts_to_change, total=len(amounts_to_change)):
+            for i in amounts_to_change:
                 # check what our current dimension is. If we are at a higher dimension
                 # we need to raise the cutoff. If we are at a lower dimension or at
                 # the dimension we need to lower it
@@ -1212,10 +933,13 @@ class Badelf(BaseElfAnalysis):
         for atom_index in atom_indices:
             # get a mask at the requested atoms
             mask = self.atom_labels == atom_index
-            if not "suffix" in kwargs.keys():
-                kwargs["suffix"] = f"_a{atom_index}"
+            call_kwargs = dict(kwargs)
+            call_kwargs.setdefault("suffix", f"_a{atom_index}")
             self._write_volume(
-                volume_mask=mask, write_grid=write_grid, filename=filename, **kwargs
+                volume_mask=mask,
+                write_grid=write_grid,
+                filename=filename,
+                **call_kwargs,
             )
 
     def write_all_atom_volumes(
@@ -1290,7 +1014,7 @@ class Badelf(BaseElfAnalysis):
             volume_mask=mask, write_grid=write_grid, filename=filename, **kwargs
         )
 
-    def get_atom_results_dataframe(self) -> pd.DataFrame:
+    def get_atom_results_dataframe(self) -> "pd.DataFrame":
         """
         Collects a summary of results for the atoms in a pandas DataFrame.
 
@@ -1300,9 +1024,10 @@ class Badelf(BaseElfAnalysis):
             A table summarizing the atomic basins.
 
         """
-        # Get atom results summary
+        import pandas as pd
+
         atom_frac_coords = self.nna_structure.frac_coords
-        atoms_df = pd.DataFrame(
+        return pd.DataFrame(
             {
                 "label": self.nna_structure.labels,
                 "x": atom_frac_coords[:, 0],
@@ -1313,55 +1038,31 @@ class Badelf(BaseElfAnalysis):
                 "surface_dist": self.min_surface_distances,
             }
         )
-        return atoms_df
 
     def write_atom_tsv(self, filepath: Path | str = "badelf_atoms.tsv"):
         """
         Writes a summary of atom results to .tsv files.
-
-        Parameters
-        ----------
-        filepath : str | Path
-            The Path to write the results to. The default is "bader_atoms.tsv".
-
-
         """
         filepath = Path(filepath)
-
-        # Get atom results summary
-        atoms_df = self.get_atom_results_dataframe()
-        formatted_atoms_df = atoms_df.copy()
-        numeric_cols = formatted_atoms_df.select_dtypes(include="number").columns
-        formatted_atoms_df[numeric_cols] = formatted_atoms_df[numeric_cols].map(
-            lambda x: f"{x:.5f}"
-        )
-
-        # Determine max width per column including header
-        col_widths = {
-            col: max(len(col), formatted_atoms_df[col].map(len).max())
-            for col in atoms_df.columns
-        }
-
-        # Note what we're writing in log
         logging.info(f"Writing Atom Summary to {filepath}")
-
-        # write output summaries
-        with open(filepath, "w") as f:
-            # Write header
-            header = "\t".join(
-                f"{col:<{col_widths[col]}}" for col in formatted_atoms_df.columns
-            )
-            f.write(header + "\n")
-
-            # Write rows
-            for _, row in formatted_atoms_df.iterrows():
-                line = "\t".join(
-                    f"{val:<{col_widths[col]}}" for col, val in row.items()
-                )
-                f.write(line + "\n")
-            # write vacuum summary to atom file
-            f.write("\n")
-            f.write(f"Vacuum Charge:\t\t{self.vacuum_charge:.5f}\n")
-            f.write(f"Vacuum Volume:\t\t{self.vacuum_volume:.5f}\n")
-            f.write(f"Total Electrons:\t{self.total_electron_number:.5f}\n")
-            f.write(f"Total Volume:\t{self.total_volume:.5f}\n")
+        atom_frac_coords = self.nna_structure.frac_coords
+        columns = ["label", "x", "y", "z", "charge", "volume", "surface_dist"]
+        rows = [
+            [
+                str(label),
+                f"{atom_frac_coords[i, 0]:.5f}",
+                f"{atom_frac_coords[i, 1]:.5f}",
+                f"{atom_frac_coords[i, 2]:.5f}",
+                f"{self.atom_charges[i]:.5f}",
+                f"{self.atom_volumes[i]:.5f}",
+                f"{self.min_surface_distances[i]:.5f}",
+            ]
+            for i, label in enumerate(self.nna_structure.labels)
+        ]
+        footer = [
+            f"Vacuum Charge:\t\t{self.vacuum_charge:.5f}",
+            f"Vacuum Volume:\t\t{self.vacuum_volume:.5f}",
+            f"Total Electrons:\t{self.total_electron_number:.5f}",
+            f"Total Volume:\t{self.total_volume:.5f}",
+        ]
+        write_padded_tsv(filepath, columns, rows, footer_lines=footer)

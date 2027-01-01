@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
 
-import math
-
 import numpy as np
 from numba import njit, prange
 
@@ -23,7 +21,6 @@ from baderkit.global_numba.transforms import (
 )
 from baderkit.global_numba.union_find import (
     find_root_with_shift1,
-    union,
     union_with_shift1,
 )
 
@@ -53,184 +50,6 @@ def get_persistence_value(value1, value2, conn_value, p1, p2, p_conn):
     persistence_score = min(diff1, diff2) * distance / (abs(avg) + eps)
 
     return persistence_score
-
-
-@njit(cache=True)
-def grow_arrays(neighbors, values, conn_coords, neigh_coords):
-    n, m = neighbors.shape
-    new_m = m * 2
-
-    new_neighbors = np.full((n, new_m), -1, neighbors.dtype)
-    new_values = np.zeros((n, new_m), values.dtype)
-    new_conn_coords = np.zeros((n, new_m, 3), conn_coords.dtype)
-    new_neigh_coords = np.zeros((n, new_m, 3), neigh_coords.dtype)
-
-    new_neighbors[:, :m] = neighbors
-    new_values[:, :m] = values
-    new_conn_coords[:, :m] = conn_coords
-    new_neigh_coords[:, :m] = neigh_coords
-
-    return new_neighbors, new_values, new_conn_coords, new_neigh_coords
-
-
-@njit(cache=True)
-def get_shift(coord):
-    shift = np.empty(3, dtype=np.int8)
-    if coord[0] < 0:
-        shift[0] = -1
-    elif coord[0] >= 0:
-        shift[0] = 1
-    if coord[1] < 0:
-        shift[1] = -1
-    elif coord[1] >= 0:
-        shift[1] = 1
-    if coord[2] < 0:
-        shift[2] = -1
-    elif coord[2] >= 0:
-        shift[2] = 1
-    return shift
-
-
-@njit(cache=True)
-def union_by_persistence(
-    neighbors,
-    values,
-    conn_coords,
-    neigh_coords,
-    cursor,
-    labels,
-    matrix,
-    extrema_values,
-    extrema_labels,
-    use_minima,
-    persistence_tol,
-):
-    shape = np.array(labels.shape)
-    all_conn_nums = np.full(len(extrema_values), -1, np.int64)
-
-    new_union = True
-
-    while new_union:
-        new_union = False
-
-        for ext_idx in range(len(extrema_values)):
-
-            num = cursor[ext_idx]
-
-            if num == all_conn_nums[ext_idx]:
-                continue
-
-            all_conn_nums[ext_idx] = num
-
-            if num == 0:
-                continue
-
-            if num == 1:
-                neigh_idx = neighbors[ext_idx, 0]
-                union(labels, extrema_labels[ext_idx], extrema_labels[neigh_idx])
-                new_union = True
-                continue
-
-            for i in range(num):
-
-                neigh_idx = neighbors[ext_idx, i]
-                neigh_val = extrema_values[neigh_idx]
-                # get shift
-                neigh_coord = neigh_coords[ext_idx, i]
-                neigh_vox = neigh_coord * shape
-
-                union(labels, extrema_labels[ext_idx], extrema_labels[neigh_idx])
-                new_union = True
-
-                conn_val = values[ext_idx, i]
-                conn_coord = conn_coords[ext_idx, i]
-
-                neigh_count = cursor[neigh_idx]
-
-                for j in range(num):
-
-                    if j <= i:
-                        continue
-
-                    neigh_idx1 = neighbors[ext_idx, j]
-                    neigh_val1 = extrema_values[neigh_idx1]
-
-                    exists = False
-                    for k in range(neigh_count):
-                        if neighbors[neigh_idx, k] == neigh_idx1:
-                            exists = True
-                            break
-
-                    if exists:
-                        continue
-
-                    conn_val1 = values[ext_idx, j]
-                    conn_coord1 = conn_coords[ext_idx, j]
-                    neigh_coord1 = neigh_coords[ext_idx, j]
-                    neigh_vox1 = neigh_coord1 * shape
-
-                    if (use_minima and conn_val >= conn_val1) or (
-                        not use_minima and conn_val <= conn_val1
-                    ):
-                        val = conn_val
-                        coord = conn_coord
-                    else:
-                        val = conn_val1
-                        coord = conn_coord1
-                    coord_vox = coord * shape
-
-                    score = get_persistence_value(
-                        extrema_values[neigh_idx],
-                        extrema_values[neigh_idx1],
-                        val,
-                        neigh_vox,
-                        neigh_vox1,
-                        coord_vox,
-                    )
-
-                    if score < persistence_tol:
-                        if (
-                            use_minima
-                            and neigh_val1 > neigh_val
-                            or not use_minima
-                            and neigh_val1 < neigh_val
-                            or neigh_val1 == neigh_val
-                            and neigh_idx1 < neigh_idx
-                        ):
-                            idx = cursor[neigh_idx1]
-                            # grow arrays if needed
-                            if idx >= neighbors.shape[1]:
-                                neighbors, values, conn_coords, neigh_coords = (
-                                    grow_arrays(
-                                        neighbors, values, conn_coords, neigh_coords
-                                    )
-                                )
-
-                            neighbors[neigh_idx1, idx] = neigh_idx
-                            values[neigh_idx1, idx] = val
-                            conn_coords[neigh_idx1, idx] = coord
-                            neigh_coords[neigh_idx1, idx] = neigh_coord
-
-                            cursor[neigh_idx1] += 1
-                        else:
-                            idx = cursor[neigh_idx]
-
-                            # grow arrays if needed
-                            if idx >= neighbors.shape[1]:
-                                neighbors, values, conn_coords, neigh_coords = (
-                                    grow_arrays(
-                                        neighbors, values, conn_coords, neigh_coords
-                                    )
-                                )
-
-                            neighbors[neigh_idx, idx] = neigh_idx1
-                            values[neigh_idx, idx] = val
-                            conn_coords[neigh_idx, idx] = coord
-                            neigh_coords[neigh_idx, idx] = neigh_coord1
-
-                            cursor[neigh_idx] += 1
-
-    return labels
 
 
 @njit(cache=True)
@@ -594,12 +413,12 @@ def group_by_hill_climb(
     valid_union = np.zeros(len(extrema_vox), dtype=np.bool_)
 
     for ext_idx in prange(len(extrema_vox)):
-        # get initial coords
         i, j, k = extrema_vox[ext_idx]
-        image = np.zeros(3, dtype=np.int8)
+        im0 = np.int8(0)
+        im1 = np.int8(0)
+        im2 = np.int8(0)
         while True:
-            # get neighbors within one voxel
-            _, (x, y, z), shift = get_best_non_vac_neighbor_with_shift(
+            _, _, _, x, y, z, si, sj, sk = get_best_non_vac_neighbor_with_shift(
                 data=data,
                 vacuum_mask=vacuum_mask,
                 i=i,
@@ -610,14 +429,14 @@ def group_by_hill_climb(
                 use_minima=use_minima,
             )
             if i != x or j != y or k != z:
-                # update point and continue
                 i = x
                 j = y
                 k = z
-                image += shift
+                im0 = np.int8(im0 + si)
+                im1 = np.int8(im1 + sj)
+                im2 = np.int8(im2 + sk)
                 continue
-            # get neighbors within two voxels
-            _, (x, y, z), shift = get_best_non_vac_neighbor_with_shift(
+            _, _, _, x, y, z, si, sj, sk = get_best_non_vac_neighbor_with_shift(
                 data=data,
                 vacuum_mask=vacuum_mask,
                 i=i,
@@ -628,20 +447,21 @@ def group_by_hill_climb(
                 use_minima=use_minima,
             )
             if i != x or j != y or k != z:
-                # update point and continue
                 i = x
                 j = y
                 k = z
-                image += shift
+                im0 = np.int8(im0 + si)
+                im1 = np.int8(im1 + sj)
+                im2 = np.int8(im2 + sk)
                 continue
-            # if were still here, we call this our final stop and break
             break
-        # record union to the final neighbor if it is an initialized extremum
         label = extrema_labels[ext_idx]
         neigh_label = coords_to_flat(i, j, k, ny_nz, nz)
         if neigh_label != label and labels[neigh_label] < num_labels:
             neigh_labels[ext_idx] = neigh_label
-            neigh_shifts[ext_idx] = image
+            neigh_shifts[ext_idx, 0] = im0
+            neigh_shifts[ext_idx, 1] = im1
+            neigh_shifts[ext_idx, 2] = im2
             valid_union[ext_idx] = True
 
     # apply unions serially to avoid data races on labels/images
@@ -913,63 +733,6 @@ def group_by_persistence(
     return unions, images
 
 
-@njit(cache=True, parallel=True)
-def get_persistence_cutoffs(data, groups, use_minima, group_vals, max_dist=5):
-    persistence_cutoffs = np.full(len(groups), np.inf, dtype=np.float64)
-    shape = np.array(data.shape)
-    for group_idx in prange(len(groups)):
-        # get group
-        group = groups[group_idx]
-        # wrap all to the same region
-        group_frac = group / shape
-        ref = group_frac[0]
-        group_frac = group_frac - np.round(group_frac - ref)
-        # convert back to vox
-        group = group_frac * shape
-        # get distances between them
-        neighs = np.empty((len(group)), dtype=np.int32)
-        dists = np.empty((len(group)), dtype=np.float64)
-        for i in range(len(group)):
-            best_dist = np.inf
-            best_neigh = -1
-            ci, cj, ck = group[i]
-            for j in range(len(group)):
-                if i == j:
-                    continue
-                ci1, cj1, ck1 = group[j]
-                dist = ((ci - ci1) ** 2 + ((cj - cj1) ** 2) + ((ck - ck1) ** 2)) ** (
-                    1 / 2
-                )
-                if dist < best_dist:
-                    best_dist = dist
-                    best_neigh = j
-            neighs[i] = best_neigh
-            dists[i] = best_dist
-
-        # get the lowest/highest connecting value between maxima/minima
-        best_val = group_vals[group_idx]
-        for j, (i, dist) in enumerate(zip(neighs, dists)):
-            # skip dists above our cutoff
-            if dist > max_dist:
-                continue
-            p1 = group[i]
-            p2 = group[j]
-            n = math.ceil(dist * 3)
-            # otherwise get values between
-            values = linear_slice(
-                data=data, p1=p1, p2=p2, n=n, is_frac=False, method="linear"
-            )
-
-            if use_minima:
-                val = values.max()
-                best_val = max(val, best_val)
-            else:
-                val = values.min()
-                best_val = min(val, best_val)
-        persistence_cutoffs[group_idx] = best_val
-    return persistence_cutoffs
-
-
 @njit(cache=True)
 def get_persistence_groups(
     labels,
@@ -981,35 +744,43 @@ def get_persistence_groups(
     nx, ny, nz = data.shape
     max_val = len(extrema_vox)
 
-    persistence_groups = []
-    for vox in extrema_vox:
-        temp = [vox]
-        temp = temp[1:]
-        persistence_groups.append(temp)
-
+    # Pass 1: count matching voxels per group (zero per-voxel heap alloc!)
+    counts = np.zeros(max_val, dtype=np.int64)
     for i in range(nx):
         for j in range(ny):
             for k in range(nz):
-                # get label
                 label = labels[i, j, k]
-                # skip unlabeled points
                 if label >= max_val:
                     continue
-                # get value and cutoff
                 value = data[i, j, k]
                 cutoff = persistence_cutoffs[label]
-                # if value is above the cutoff, add to the group
-                if not use_minima and value >= cutoff or use_minima and value <= cutoff:
-                    point = np.array((i, j, k), dtype=np.int16)
-                    persistence_groups[label].append(point)
+                if (not use_minima and value >= cutoff) or (
+                    use_minima and value <= cutoff
+                ):
+                    counts[label] += 1
 
-    # convert to arrays
     array_groups = []
-    for i in persistence_groups:
-        new_group = np.empty((len(i), 3), dtype=np.int16)
-        for idx, val in enumerate(i):
-            new_group[idx] = val
-        array_groups.append(new_group)
+    for g in range(max_val):
+        array_groups.append(np.empty((counts[g], 3), dtype=np.int16))
+
+    # Pass 2: fill preallocated arrays in exact (i, j, k) order
+    cursors = np.zeros(max_val, dtype=np.int64)
+    for i in range(nx):
+        for j in range(ny):
+            for k in range(nz):
+                label = labels[i, j, k]
+                if label >= max_val:
+                    continue
+                value = data[i, j, k]
+                cutoff = persistence_cutoffs[label]
+                if (not use_minima and value >= cutoff) or (
+                    use_minima and value <= cutoff
+                ):
+                    pos = cursors[label]
+                    array_groups[label][pos, 0] = i
+                    array_groups[label][pos, 1] = j
+                    array_groups[label][pos, 2] = k
+                    cursors[label] = pos + 1
     return array_groups
 
 

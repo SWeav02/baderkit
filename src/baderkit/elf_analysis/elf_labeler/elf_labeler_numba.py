@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 
+import math
+
 import numpy as np
 from numba import njit, prange
 
-from baderkit.global_numba.interpolation import linear_slice
 from baderkit.global_numba.transforms import INT_TO_IMAGE
 
 
@@ -17,96 +18,102 @@ def get_core_dist_ratios(
     core_basins,
     volume_bond_fracs,
 ):
-
+    nx, ny, nz = labels.shape
+    n_atoms = len(atom_frac_coords)
     basin_fracs = np.zeros(len(basin_frac_coords), dtype=np.float64)
 
     for nna_idx in prange(len(nna_indices)):
-        # skip cores
         local_idx = nna_indices[nna_idx]
-        local_coords = basin_frac_coords[local_idx]
+        lx = basin_frac_coords[local_idx, 0]
+        ly = basin_frac_coords[local_idx, 1]
+        lz = basin_frac_coords[local_idx, 2]
         local_bond_frac = volume_bond_fracs[local_idx]
         total_basin_frac = 0.0
-
         total_frac = 0.0
-        for atom_idx, atom_image, frac in local_bond_frac:
-            if atom_idx >= len(atom_frac_coords):
-                # this is an nna in the charge density and we don't want to include
-                # it.
+
+        for r in range(local_bond_frac.shape[0]):
+            atom_idx = int(local_bond_frac[r, 0])
+            if atom_idx >= n_atoms:
                 continue
-            # TODO: Also skip anions?
-            atom_coords = (
-                atom_frac_coords[int(atom_idx)] + INT_TO_IMAGE[int(atom_image)]
-            )
-            # labels between the coords
-            label_line = linear_slice(
-                labels, atom_coords, local_coords, method="nearest"
-            )
-            # get the last point that is part of the core
-            for idx, i in enumerate(label_line):
-                if core_basins[int(i)] == -1:
+            atom_image = int(local_bond_frac[r, 1])
+            frac = local_bond_frac[r, 2]
+            ax = atom_frac_coords[atom_idx, 0] + INT_TO_IMAGE[atom_image, 0]
+            ay = atom_frac_coords[atom_idx, 1] + INT_TO_IMAGE[atom_image, 1]
+            az = atom_frac_coords[atom_idx, 2] + INT_TO_IMAGE[atom_image, 2]
+
+            dx = lx - ax
+            dy = ly - ay
+            dz = lz - az
+            # Match linear_slice default n=100 points: t = s / 99
+            n_pts = 100
+            inv_nm1 = 1.0 / (n_pts - 1)
+            first_non_core = n_pts - 1
+            for s in range(n_pts):
+                t = s * inv_nm1
+                fi = (ax + t * dx) * nx
+                fj = (ay + t * dy) * ny
+                fk = (az + t * dz) * nz
+                ii = int(round(fi)) % nx
+                jj = int(round(fj)) % ny
+                kk = int(round(fk)) % nz
+                lbl = int(labels[ii, jj, kk])
+                if core_basins[lbl] == -1:
+                    first_non_core = s
                     break
-            # we found no core and we skip this point
-            if idx == 0:
+
+            if first_non_core == 0:
                 continue
             total_frac += frac
-            # get fraction of bond belonging to the nna
-            atom_frac = idx / (len(label_line) - 1)
-            nna_frac = 1 - atom_frac
-
-            # add fraction making up bond
+            atom_frac = first_non_core * inv_nm1
+            nna_frac = 1.0 - atom_frac
             total_basin_frac += nna_frac * frac
 
-        # adjust for any fractions that had no cores
-        if total_frac == 0:
+        if total_frac == 0.0:
             continue
-        frac_mult = 1 / total_frac
-        # update arrays
-        basin_fracs[local_idx] = total_basin_frac * frac_mult
+        basin_fracs[local_idx] = total_basin_frac / total_frac
 
     return basin_fracs
 
 
 @njit(cache=True, parallel=True)
 def get_core_dists(
-    labels,
     basin_frac_coords,
     atom_frac_coords,
     matrix,
-    nna_indices,
-    core_basins,
     volume_bond_fracs,
 ):
+    n_atoms = len(atom_frac_coords)
+    n_basins = len(basin_frac_coords)
+    basin_dists = np.zeros(n_basins, dtype=np.float64)
+    m00, m01, m02 = matrix[0, 0], matrix[0, 1], matrix[0, 2]
+    m10, m11, m12 = matrix[1, 0], matrix[1, 1], matrix[1, 2]
+    m20, m21, m22 = matrix[2, 0], matrix[2, 1], matrix[2, 2]
 
-    basin_dists = np.zeros(len(basin_frac_coords), dtype=np.float64)
-
-    for local_idx in prange(len(basin_frac_coords)):
-        # skip cores
-        local_coords = basin_frac_coords[local_idx]
-        local_cart_coords = local_coords @ matrix
+    for local_idx in prange(n_basins):
+        lx = basin_frac_coords[local_idx, 0]
+        ly = basin_frac_coords[local_idx, 1]
+        lz = basin_frac_coords[local_idx, 2]
         local_bond_frac = volume_bond_fracs[local_idx]
         weighted_dist = 0.0
-
         total_frac = 0.0
-        for atom_idx, atom_image, frac in local_bond_frac:
-            if atom_idx >= len(atom_frac_coords):
-                # this is an nna in the charge density and we don't want to include
-                # it.
-                continue
-            atom_coords = (
-                atom_frac_coords[int(atom_idx)] + INT_TO_IMAGE[int(atom_image)]
-            )
-            total_frac += frac
-            # get distance to atom
-            atom_cart_coords = atom_coords @ matrix
-            dist = np.linalg.norm(atom_cart_coords - local_cart_coords)
-            # add this neighbors portion of the fraction
-            weighted_dist += dist * frac
 
-        # adjust for any fractions that had no cores
-        if total_frac == 0:
+        for r in range(local_bond_frac.shape[0]):
+            atom_idx = int(local_bond_frac[r, 0])
+            if atom_idx >= n_atoms:
+                continue
+            atom_image = int(local_bond_frac[r, 1])
+            frac = local_bond_frac[r, 2]
+            dx = atom_frac_coords[atom_idx, 0] + INT_TO_IMAGE[atom_image, 0] - lx
+            dy = atom_frac_coords[atom_idx, 1] + INT_TO_IMAGE[atom_image, 1] - ly
+            dz = atom_frac_coords[atom_idx, 2] + INT_TO_IMAGE[atom_image, 2] - lz
+            cx = dx * m00 + dy * m10 + dz * m20
+            cy = dx * m01 + dy * m11 + dz * m21
+            cz = dx * m02 + dy * m12 + dz * m22
+            total_frac += frac
+            weighted_dist += math.sqrt(cx * cx + cy * cy + cz * cz) * frac
+
+        if total_frac == 0.0:
             continue
-        frac_mult = 1 / total_frac
-        # update arrays
-        basin_dists[local_idx] = weighted_dist * frac_mult
+        basin_dists[local_idx] = weighted_dist / total_frac
 
     return basin_dists

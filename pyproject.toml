@@ -30,7 +30,7 @@ version="0.10.2"
 authors = [{name = "Sam M. Weaver", email = "sammweaver@gmail.com"}]
 
 # Info for PyPI
-description="BaderKit is a python reimplementaion of the Henkelman Group's Bader code built on numba, numpy, and pymatgen."
+description="BaderKit is a python reimplementation of the Henkelman Group's Bader code built on numba, numpy, and pymatgen."
 readme = "README.md"
 
 # General name for our LICENSE file
@@ -42,7 +42,10 @@ classifiers=[
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: BSD License",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Operating System :: OS Independent",
 ]
 
@@ -52,36 +55,43 @@ requires-python=">=3.10"
 # Cap packages vs. future major releases where possible
 dependencies = [
     "numpy>=1.26.0,<3.0",
-    "pandas>=2.1.0,<3.0",
     "pymatgen>=2022.1.9",
     "scipy>=1.7.2,<2.0",
     "numba>=0.59.0,<=0.68.1",
-    "typer>=0.6.1,<=0.29.3",
-    "rich>=11.0,<=15.0.0",
+    "typer>=0.12.0,<=0.29.3",
 ]
 
 
 [project.optional-dependencies]
+hdf5 = [
+    "h5py>=3.6.0,<4",
+]
+plotting = [
+    "pyvista>=0.47.0,<=0.49.3",
+]
 gui = [
     "pyvista>=0.47.0,<=0.49.3",
     "pyvistaqt>=0.6.0,<=0.14.1",
     "qtpy>=2.0.0,<3.0",
-    "PyQt5"
+    "PyQt5",
+    "pillow",
 ]
-
-# For development and testing. Taken straight from simmate
-DEV = [
+test = [
     "pytest",
     "pytest-xdist",
-    "black",
-    "isort",
+    "h5py>=3.6.0,<4",
+]
+docs = [
     "mkdocs",
     "mkdocs-material",
     "mkdocstrings-python",
-    "h5py>=3.6.0,<4",
-    "spyder",
-    "spyder-kernels",
-#   "mkdocs_autorefs",
+]
+lint = [
+    "black",
+    "isort",
+]
+dev = [
+    "baderkit[test,docs,lint]",
 ]
 
 # Link to our homepage. Use github for now.
@@ -102,21 +112,12 @@ where = ["src"]
 # this to grab all files because this could break installation. This can
 # be effectively the opposite of .gitignore.
 [tool.setuptools]
-include-package-data = true
+include-package-data = false
 
 [tool.setuptools.package-data]
 baderkit = [
-    "**/*.md",
-    "**/*.rst",
-    "**/*.json",
-    "**/*.csv",
-    "**/*.yaml",
-    "**/*.html",
-    "**/*.svg",
-    "**/*.toml",
-    "**/*.css",
-    "**/*.js",
-    "**/*.qss"
+    "ui/gui/stylesheets/*.qss",
+    "ui/gui/stylesheets/*.svg",
 ]
 # Note, the default is to include everything, but I don't want to ship test
 # files. I could switch this to use exclude-package-data in the future.
@@ -139,5 +140,4 @@ profile = "black"
 # -----------------------------------------------------------------------------
 
 [tool.uv]
-required-environments = "sys_platform == 'win32' and platform_machine == 'AMD64'"
 no-build-package = ["numba"]

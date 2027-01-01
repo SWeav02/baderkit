@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
 
 import logging
+from typing import TYPE_CHECKING
 
 import numpy as np
-import pandas as pd
 import pyvista as pv
 from numpy.typing import NDArray
 from pymatgen.analysis.molecule_structure_comparator import CovalentRadius
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 from baderkit.toolkit.structure import Structure
 
@@ -343,15 +346,17 @@ class StructurePlotter(VtkPlotter):
             self._update_bond_meshes()
 
     @property
-    def atom_df(self) -> pd.DataFrame:
+    def atom_df(self) -> "pd.DataFrame":
         """
 
         Returns
         -------
-        atom_df : TYPE
+        atom_df : pd.DataFrame
             A dataframe summarizing the properties of the atom meshes.
 
         """
+        import pandas as pd
+
         # construct a pandas dataframe for each atom
         visible = self.atom_opacities > 0
         atom_df = pd.DataFrame(
@@ -365,7 +370,7 @@ class StructurePlotter(VtkPlotter):
         return atom_df
 
     @atom_df.setter
-    def atom_df(self, atom_df: pd.DataFrame):
+    def atom_df(self, atom_df: "pd.DataFrame"):
         # set each property from the dataframe
         self.atom_opacities = atom_df["Visible"]
         self.atom_colors = atom_df["Color"]

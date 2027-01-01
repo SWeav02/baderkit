@@ -4,18 +4,19 @@ import importlib
 import logging
 import time
 from pathlib import Path
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
-import pandas as pd
 from numpy.typing import NDArray
 
 from baderkit._base_analysis import BaseAnalysis
-from baderkit.global_numba.basic import merge_frac_coords_weighted
+from baderkit.global_numba.basic import get_lowest_uint, merge_frac_coords_weighted
 from baderkit.global_numba.basins import (
+    assign_basins_to_atoms_numba,
     get_edges_w_images,
     get_min_avg_surface_dists,
     get_neighboring_basin_surface_area,
+    get_thin_basin_edges,
     update_labels_and_images,
 )
 from baderkit.global_numba.betti_numbers import (
@@ -26,8 +27,12 @@ from baderkit.global_numba.persistence import (
 )
 from baderkit.global_numba.transforms import IMAGE_TO_INT
 from baderkit.toolkit import Structure
+from baderkit.toolkit.formats import write_padded_tsv
 
 from .methods import BaderMethod
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 # This allows for Self typing and is compatible with python 3.10
 Self = TypeVar("Self", bound="Bader")
@@ -454,7 +459,7 @@ class Bader(BaseAnalysis):
 
         """
         if self._maxima_cart is None:
-            self._maxima_cart = self.reference_grid.frac_to_cart(self._maxima_frac)
+            self._maxima_cart = self.reference_grid.frac_to_cart(self.maxima_frac)
         return self._maxima_cart
 
     @property
@@ -830,8 +835,8 @@ class Bader(BaseAnalysis):
 
         """
         if self._minima_cart is None:
-            self._minima_cart = self.reference_grid.frac_to_cart(self._minima_frac)
-        return self._minima_vox
+            self._minima_cart = self.reference_grid.frac_to_cart(self.minima_frac)
+        return self._minima_cart
 
     @property
     def minima_charge_values(self) -> NDArray[float]:
@@ -976,125 +981,62 @@ class Bader(BaseAnalysis):
             self._get_betti_numbers(True)
         return self._minima_betti_numbers
 
-    @property
-    def persistence_tol(self) -> float:
-        """
-
-        Returns
-        -------
-        float
-            It is common for false maxima to be found using only nearest neighbor
-            points. To deal with this we combine pairs of basins that have low
-            topological persistence.
-
-            The persistence score is calculated as:
-
-                score = (connection_value - higher_minimum) / connection_value
-
-
-        """
-        return self._persistence_tol
-
-    @persistence_tol.setter
-    def persistence_tol(self, value: float):
-        self._persistence_tol = value
-        # reset atom properties
-        self._reset_properties(
-            exclude_properties=[
-                "vacuum_mask",
-                "num_vacuum",
-                "vacuum_charge",
-                "vacuum_volume",
-                "structure",
-            ]
-        )
-
     ###########################################################################
-    # Saddle Properties
+    # Saddle Properties (computed lazily on first access)
     ###########################################################################
 
     @property
     def saddle1_vox(self) -> NDArray[int]:
         """
-
-        Returns
-        -------
-        NDArray[int]
-            Grid coordinates of the type 1 saddles found in the system
-
+        Grid coordinates of the type 1 saddles found in the system.
         """
         if self._saddle1_vox is None:
-            self._run_minima_bader()
+            self._compute_saddles(use_minima=True)
         return self._saddle1_vox.round(10)
 
     @property
     def saddle1_frac(self) -> NDArray[int]:
         """
-
-        Returns
-        -------
-        NDArray[int]
-            Fractional coordinates of the type 1 saddles found in the system
-
+        Fractional coordinates of the type 1 saddles found in the system.
         """
         if self._saddle1_frac is None:
-            self._run_minima_bader()
+            self._compute_saddles(use_minima=True)
         return self._saddle1_frac.round(10)
 
     @property
     def saddle1_cart(self) -> NDArray[int]:
         """
-
-        Returns
-        -------
-        NDArray[int]
-            Cartesian coordinates of the type 1 saddles found in the system
-
+        Cartesian coordinates of the type 1 saddles found in the system.
         """
         if self._saddle1_cart is None:
-            self._saddle1_cart = self.reference_grid.frac_to_cart(self._saddle1_frac)
+            self._saddle1_cart = self.reference_grid.frac_to_cart(self.saddle1_frac)
         return self._saddle1_cart.round(10)
 
     @property
     def saddle2_vox(self) -> NDArray[int]:
         """
-
-        Returns
-        -------
-        NDArray[int]
-            Voxel coordinates of the type 2 saddles found in the system
-
+        Voxel coordinates of the type 2 saddles found in the system.
         """
         if self._saddle2_vox is None:
-            self._run_maxima_bader()
+            self._compute_saddles(use_minima=False)
         return self._saddle2_vox.round(10)
 
     @property
     def saddle2_frac(self) -> NDArray[int]:
         """
-
-        Returns
-        -------
-        NDArray[int]
-            Fractional coordinates of the type 2 saddles found in the system
-
+        Fractional coordinates of the type 2 saddles found in the system.
         """
         if self._saddle2_frac is None:
-            self._run_maxima_bader()
+            self._compute_saddles(use_minima=False)
         return self._saddle2_frac.round(10)
 
     @property
     def saddle2_cart(self) -> NDArray[int]:
         """
-
-        Returns
-        -------
-        NDArray[int]
-            Cartesian coordinates of the type 2 saddles found in the system
-
+        Cartesian coordinates of the type 2 saddles found in the system.
         """
         if self._saddle2_cart is None:
-            self._saddle2_cart = self.reference_grid.frac_to_cart(self._saddle2_frac)
+            self._saddle2_cart = self.reference_grid.frac_to_cart(self.saddle2_frac)
         return self._saddle2_cart.round(10)
 
     @property
@@ -1152,7 +1094,7 @@ class Bader(BaseAnalysis):
 
         """
         if self._saddle1_connections is None:
-            self._run_minima_bader()
+            self._compute_saddles(use_minima=True)
         return self._saddle1_connections
 
     @property
@@ -1168,7 +1110,7 @@ class Bader(BaseAnalysis):
 
         """
         if self._saddle2_connections is None:
-            self._run_maxima_bader()
+            self._compute_saddles(use_minima=False)
         return self._saddle2_connections
 
     ###########################################################################
@@ -1427,92 +1369,144 @@ class Bader(BaseAnalysis):
 
         return [i.value for i in BaderMethod]
 
-    def _run_maxima_bader(self) -> None:
+    def _run_bader(self, use_minima: bool) -> None:
         """
-        Runs the entire Bader process and saves results to class variables.
-
+        Runs the Bader algorithm for maxima or minima and saves results.
         """
         t0 = time.time()
-        logging.info(f"Beginning Bader Algorithm Using '{self.method.name}' Method")
-        # Normalize the method name to a module and class name
-        module_name = self.method.replace(
-            "-", "_"
-        )  # 'pseudo-neargrid' -> 'pseudo_neargrid'
+        label_str = "Minima Bader" if use_minima else "Bader"
+        logging.info(
+            f"Beginning {label_str} Algorithm Using '{self.method.name}' Method"
+        )
+        module_name = self.method.replace("-", "_")
         class_name = (
             "".join(part.capitalize() for part in module_name.split("_")) + "Method"
         )
-
-        # import method
         mod = importlib.import_module(f"baderkit.bader.methods.{module_name}")
         Method = getattr(mod, class_name)
 
-        # Instantiate and run the selected method
         method = Method(
             charge_grid=self.charge_grid,
             reference_grid=self.reference_grid,
             vacuum_mask=self.vacuum_mask,
             num_vacuum=self.num_vacuum,
             persistence_tol=self.persistence_tol,
-            use_minima=False,
+            use_minima=use_minima,
         )
         if self._use_overdetermined:
             method._use_overdetermined = True
         results = method.run()
 
+        ext_repl = "minima" if use_minima else "maxima"
         for key, value in results.items():
             if "extrema" in key:
-                new_key = key.replace("extrema", "maxima")
-                setattr(self, f"_{new_key}", value)
-            else:
+                setattr(self, f"_{key.replace('extrema', ext_repl)}", value)
+            elif not use_minima:
                 setattr(self, f"_{key}", value)
 
         t1 = time.time()
         logging.info("Bader Algorithm Complete")
-        logging.info(f"Time: {round(t1-t0,2)}")
+        logging.info(f"Time: {round(t1 - t0, 2)}")
+
+    def _run_maxima_bader(self) -> None:
+        self._run_bader(use_minima=False)
 
     def _run_minima_bader(self) -> None:
-        """
-        Runs the entire Bader process and saves results to class variables.
+        self._run_bader(use_minima=True)
 
-        """
+    def _compute_saddles(self, use_minima: bool) -> None:
+        """Lazily locate, refine, and filter saddle points for maxima or minima basins."""
+        from baderkit.global_numba.critical_points import (
+            find_potential_saddle_points,
+            get_saddle_connections,
+            refine_critical_points,
+            remove_adjacent_saddles,
+        )
+        from baderkit.global_numba.persistence import remove_low_persistence_saddles
+
+        logging.info("Locating potential saddle points")
         t0 = time.time()
-        logging.info(
-            f"Beginning Minima Bader Algorithm Using '{self.method.name}' Method"
+        if use_minima:
+            labels = self.minima_basin_labels
+            images = self.minima_basin_images
+            extrema_vox = self.minima_vox
+            saddle_morses = np.array((1, 11, 21, 22), dtype=np.int64)
+            saddle_type = 1
+        else:
+            labels = self.maxima_basin_labels
+            images = self.maxima_basin_images
+            extrema_vox = self.maxima_vox
+            saddle_morses = np.array((2, 10, 20, 21), dtype=np.int64)
+            saddle_type = 2
+
+        transforms, _ = self.reference_grid.point_neighbor_transforms
+        edge_mask = get_thin_basin_edges(
+            data=self.reference_grid.total,
+            labels=labels,
+            images=images,
+            neighbor_transforms=transforms,
+            use_minima=use_minima,
+            vacuum_label=len(extrema_vox),
         )
-        # Normalize the method name to a module and class name
-        module_name = self.method.replace(
-            "-", "_"
-        )  # 'pseudo-neargrid' -> 'pseudo_neargrid'
-        class_name = (
-            "".join(part.capitalize() for part in module_name.split("_")) + "Method"
+        saddle_mask = find_potential_saddle_points(
+            data=self.reference_grid.total,
+            edge_mask=edge_mask,
+            lattice=self.reference_grid.matrix,
+            transforms=transforms,
+            use_minima=use_minima,
         )
-
-        # import method
-        mod = importlib.import_module(f"baderkit.bader.methods.{module_name}")
-        Method = getattr(mod, class_name)
-
-        # Instantiate and run the selected method
-        method = Method(
-            charge_grid=self.charge_grid,
-            reference_grid=self.reference_grid,
-            vacuum_mask=self.vacuum_mask,
-            num_vacuum=self.num_vacuum,
-            use_minima=True,
-            persistence_tol=self.persistence_tol,
+        saddle_vox = np.argwhere(saddle_mask)
+        saddle_connections = get_saddle_connections(
+            saddle_coords=saddle_vox,
+            data=self.reference_grid.total,
+            labels=labels,
+            images=images,
+            use_minima=use_minima,
         )
-        if self._use_overdetermined:
-            method._use_overdetermined = True
-        results = method.run()
+        refined_coords, _, _ = refine_critical_points(
+            critical_coords=saddle_vox,
+            data=self.reference_grid.total,
+            matrix=self.reference_grid.matrix,
+            target_indices=saddle_morses,
+            max_change=100,
+            max_iter=300,
+            grad_tol=5e-4,
+            h=1.0,
+            eig_rel_tol=1e-4,
+        )
+        shape = self.reference_grid.shape
+        important = remove_adjacent_saddles(
+            refined_vox=refined_coords,
+            shape=shape,
+        )
+        refined_coords = refined_coords[important]
+        saddle_connections = saddle_connections[important]
 
-        # set related properties
-        for key, value in results.items():
-            if "extrema" in key or "saddle" in key:
-                new_key = key.replace("extrema", "minima")
-                setattr(self, f"_{new_key}", value)
+        saddle_vox = np.round(refined_coords).astype(np.int64) % shape
+        saddle_mask[:] = False
+        saddle_mask[saddle_vox[:, 0], saddle_vox[:, 1], saddle_vox[:, 2]] = True
+        saddle_vox = np.argwhere(saddle_mask)
 
+        important = remove_low_persistence_saddles(
+            data=self.reference_grid.total,
+            labels=labels,
+            saddle_mask=saddle_mask,
+            saddle_vox=saddle_vox,
+            persistence_tol=self.persistence_tol * 10,
+            matrix=self.reference_grid.matrix,
+            max_cart_offset=0.5,
+            min_cart_offset=self.reference_grid.max_point_dist * 2,
+            n_divide=3,
+        )
+        saddle_vox = saddle_vox[important]
+        setattr(self, f"_saddle{saddle_type}_vox", saddle_vox)
+        setattr(self, f"_saddle{saddle_type}_frac", saddle_vox / shape)
+        setattr(
+            self, f"_saddle{saddle_type}_connections", saddle_connections[important]
+        )
         t1 = time.time()
-        logging.info("Bader Algorithm Complete")
-        logging.info(f"Time: {round(t1-t0,2)}")
+        logging.info("Saddle Location Complete")
+        logging.info(f"Time: {round(t1 - t0, 2)}")
 
     def assign_basins_to_structure(
         self, structure: Structure, nna_cutoff: bool | float = False
@@ -1552,51 +1546,45 @@ class Bader(BaseAnalysis):
         basins = self.maxima_frac  # (N_basins, 3)
         atoms = structure.frac_coords  # (N_atoms, 3)
 
-        # get lattice matrix and number of atoms/basins
         L = structure.lattice.matrix  # (3, 3)
-        N_basins = len(basins)
+        max_dist = float(np.linalg.norm(L.sum(axis=0)) + 1.0)
 
         def get_atom_basins(atoms, basins):
-            # Vectorized deltas, minimum‑image wrapping
-            diffs = atoms[None, :, :] - basins[:, None, :]
-            diffs += np.where(diffs <= -0.5, 1, 0)
-            diffs -= np.where(diffs >= 0.5, 1, 0)
-
-            # Cartesian diffs & distances
-            cart = np.einsum("bij,jk->bik", diffs, L)
-            dists = np.linalg.norm(cart, axis=2)
-
-            # Basin→atom assignment & distances
-            basin_atoms = np.argmin(dists, axis=1)  # (N_basins,)
-            basin_atom_dists = dists[np.arange(N_basins), basin_atoms]  # (N_basins,)
-
-            # basin->atom shifts
+            basin_atoms, basin_atom_dists = assign_basins_to_atoms_numba(
+                np.ascontiguousarray(basins, dtype=np.float64),
+                np.ascontiguousarray(atoms, dtype=np.float64),
+                np.ascontiguousarray(L, dtype=np.float64),
+                max_dist,
+            )
             atom_fracs = atoms[basin_atoms]
             shifts = np.round(basins - atom_fracs).astype(int)
-
             return basin_atoms, basin_atom_dists, shifts
 
         basin_atoms, basin_atom_dists, shifts = get_atom_basins(atoms, basins)
 
         if nna_cutoff:
-            # add dummy atoms at basin maxima far from atoms
             for coords, dist in zip(basins, basin_atom_dists):
                 if dist > nna_cutoff:
-                    # add a dummy atom to the structure
                     structure.append("X", coords)
-            # recalculate distances
             atoms = structure.frac_coords
             basin_atoms, basin_atom_dists, shifts = get_atom_basins(atoms, basins)
 
-        # convert shifts to integer representations and assing
         shifts = IMAGE_TO_INT[shifts[:, 0], shifts[:, 1], shifts[:, 2]]
+        label_dtype = get_lowest_uint(len(structure))
+        base_labels = self.maxima_basin_labels
+        if np.iinfo(base_labels.dtype).max <= len(structure):
+            work_labels = base_labels.astype(label_dtype, copy=True)
+        else:
+            work_labels = base_labels.copy()
         atom_labels, atom_images = update_labels_and_images(
-            labels=self.maxima_basin_labels.copy(),
+            labels=work_labels,
             images=self.maxima_basin_images.copy(),
             label_map=basin_atoms,
             image_map=shifts,
             new_vacuum_label=len(structure),
         )
+        if atom_labels.dtype != label_dtype:
+            atom_labels = atom_labels.astype(label_dtype)
 
         atom_charges = np.bincount(
             basin_atoms, weights=self.basin_charges, minlength=len(structure)
@@ -1716,8 +1704,13 @@ class Bader(BaseAnalysis):
         extrema_base_vals = self.reference_grid.total[
             base_extrema[:, 0], base_extrema[:, 1], base_extrema[:, 2]
         ]
+        from numba.typed import List as NumbaList
+
+        typed_groups = NumbaList()
+        for g in extrema_groups:
+            typed_groups.append(g)
         extrema_betti_numbers, extrema_betti_vals = get_all_betti_numbers_scanning(
-            extrema_groups,
+            typed_groups,
             extrema_base_vals,
             self.reference_grid.total,
             use_minima=use_minima,
@@ -1922,7 +1915,7 @@ class Bader(BaseAnalysis):
         kwargs["suffix"] = f"_{species}"
         self._write_volume(volume_mask=mask, **kwargs)
 
-    def get_atom_results_dataframe(self) -> pd.DataFrame:
+    def get_atom_results_dataframe(self) -> "pd.DataFrame":
         """
         Collects a summary of results for the atoms in a pandas DataFrame.
 
@@ -1932,9 +1925,10 @@ class Bader(BaseAnalysis):
             A table summarizing the atomic basins.
 
         """
-        # Get atom results summary
+        import pandas as pd
+
         atom_frac_coords = self.structure.frac_coords
-        atoms_df = pd.DataFrame(
+        return pd.DataFrame(
             {
                 "label": self.structure.labels,
                 "x": atom_frac_coords[:, 0],
@@ -1945,9 +1939,8 @@ class Bader(BaseAnalysis):
                 "surface_dist": self.atom_min_surface_distances,
             }
         )
-        return atoms_df
 
-    def get_basin_results_dataframe(self, basin_tol: float):
+    def get_basin_results_dataframe(self, basin_tol: float) -> "pd.DataFrame":
         """
         Collects a summary of results for the basins in a pandas DataFrame.
 
@@ -1959,9 +1952,11 @@ class Bader(BaseAnalysis):
             The total charge value below which a basin will not be considered significant.
 
         """
+        import pandas as pd
+
         subset = self.basin_charges > basin_tol
         basin_frac_coords = self.maxima_frac[subset]
-        basin_df = pd.DataFrame(
+        return pd.DataFrame(
             {
                 "atoms": np.array(self.structure.labels)[self.basin_atoms[subset]],
                 "x": basin_frac_coords[:, 0],
@@ -1973,116 +1968,81 @@ class Bader(BaseAnalysis):
                 "atom_dist": self.basin_atom_dists[subset],
             }
         )
-        return basin_df
 
     def write_atom_tsv(self, filepath: Path | str = "bader_atoms.tsv"):
         """
         Writes a summary of atom results to .tsv files.
-
-        Parameters
-        ----------
-        filepath : str | Path
-            The Path to write the results to. The default is "bader_atoms.tsv".
-
-
         """
         filepath = Path(filepath)
-
-        # Get atom results summary
-        atoms_df = self.get_atom_results_dataframe()
-        formatted_atoms_df = atoms_df.copy()
-        numeric_cols = formatted_atoms_df.select_dtypes(include="number").columns
-        formatted_atoms_df[numeric_cols] = formatted_atoms_df[numeric_cols].map(
-            lambda x: f"{x:.5f}"
-        )
-
-        # Determine max width per column including header
-        col_widths = {
-            col: max(len(col), formatted_atoms_df[col].map(len).max())
-            for col in atoms_df.columns
-        }
-
-        # Note what we're writing in log
         logging.info(f"Writing Atom Summary to {filepath}")
-
-        # write output summaries
-        with open(filepath, "w") as f:
-            # Write header
-            header = "\t".join(
-                f"{col:<{col_widths[col]}}" for col in formatted_atoms_df.columns
-            )
-            f.write(header + "\n")
-
-            # Write rows
-            for _, row in formatted_atoms_df.iterrows():
-                line = "\t".join(
-                    f"{val:<{col_widths[col]}}" for col, val in row.items()
-                )
-                f.write(line + "\n")
-            # write vacuum summary to atom file
-            f.write("\n")
-            f.write(f"Vacuum Charge:\t\t{self.vacuum_charge:.5f}\n")
-            f.write(f"Vacuum Volume:\t\t{self.vacuum_volume:.5f}\n")
-            f.write(f"Total Electrons:\t{self.total_electron_number:.5f}\n")
-            f.write(f"Total Volume:\t{self.total_volume:.5f}\n")
+        atom_frac_coords = self.structure.frac_coords
+        columns = ["label", "x", "y", "z", "charge", "volume", "surface_dist"]
+        rows = [
+            [
+                str(label),
+                f"{atom_frac_coords[i, 0]:.5f}",
+                f"{atom_frac_coords[i, 1]:.5f}",
+                f"{atom_frac_coords[i, 2]:.5f}",
+                f"{self.atom_charges[i]:.5f}",
+                f"{self.atom_volumes[i]:.5f}",
+                f"{self.atom_min_surface_distances[i]:.5f}",
+            ]
+            for i, label in enumerate(self.structure.labels)
+        ]
+        footer = [
+            f"Vacuum Charge:\t\t{self.vacuum_charge:.5f}",
+            f"Vacuum Volume:\t\t{self.vacuum_volume:.5f}",
+            f"Total Electrons:\t{self.total_electron_number:.5f}",
+            f"Total Volume:\t{self.total_volume:.5f}",
+        ]
+        write_padded_tsv(filepath, columns, rows, footer_lines=footer)
 
     def write_basin_tsv(self, filepath: Path | str = "bader_basins.tsv"):
         """
         Writes a summary of basin results to .tsv files.
-
-        Parameters
-        ----------
-        filepath : str | Path
-            The Path to write the results to. The default is "bader_basins.tsv".
-
         """
         filepath = Path(filepath)
-
-        # Get basin results summary
-        basin_df = self.get_basin_results_dataframe(0.01)
-        formatted_basin_df = basin_df.copy()
-        numeric_cols = formatted_basin_df.select_dtypes(include="number").columns
-        formatted_basin_df[numeric_cols] = formatted_basin_df[numeric_cols].map(
-            lambda x: f"{x:.5f}"
-        )
-
-        # Determine max width per column including header
-        col_widths = {
-            col: max(len(col), formatted_basin_df[col].map(len).max())
-            for col in basin_df.columns
-        }
-
-        # Write to file with aligned columns using tab as separator
-
-        # Note what we're writing in log
-
         logging.info(f"Writing Basin Summary to {filepath}")
+        subset = np.flatnonzero(self.basin_charges > 0.01)
+        labels = self.structure.labels
+        basin_frac_coords = self.maxima_frac
+        columns = [
+            "atoms",
+            "x",
+            "y",
+            "z",
+            "charge",
+            "volume",
+            "surface_dist",
+            "atom_dist",
+        ]
+        rows = [
+            [
+                str(labels[self.basin_atoms[idx]]),
+                f"{basin_frac_coords[idx, 0]:.5f}",
+                f"{basin_frac_coords[idx, 1]:.5f}",
+                f"{basin_frac_coords[idx, 2]:.5f}",
+                f"{self.basin_charges[idx]:.5f}",
+                f"{self.basin_volumes[idx]:.5f}",
+                f"{self.basin_min_surface_distances[idx]:.5f}",
+                f"{self.basin_atom_dists[idx]:.5f}",
+            ]
+            for idx in subset
+        ]
+        write_padded_tsv(filepath, columns, rows)
 
-        # write output summaries
-        with open(filepath, "w") as f:
-            # Write header
-            header = "\t".join(f"{col:<{col_widths[col]}}" for col in basin_df.columns)
-            f.write(header + "\n")
-
-            # Write rows
-            for _, row in formatted_basin_df.iterrows():
-                line = "\t".join(
-                    f"{val:<{col_widths[col]}}" for col, val in row.items()
-                )
-                f.write(line + "\n")
-
-    def to_dict(self, include_minima: bool = False, **kwargs) -> dict:
+    def to_dict(
+        self, include_minima: bool = False, serializable: bool = False, **kwargs
+    ) -> dict:
         """
         Converts the Bader object to a dictionary.
-
-        Returns
-        -------
-        dict
-            A dictionary representation of the Bader object.
-
         """
-        results = super().to_dict(**kwargs)
+        results = super().to_dict(serializable=serializable, **kwargs)
         if include_minima:
-            results["minima_results"] = self._to_dict(self._minima_results)
-            results["saddle_results"] = self._to_dict(self._saddle_results)
+            results["minima_results"] = self._to_dict(
+                self._minima_results, serializable=serializable
+            )
+            results["saddle_results"] = self._to_dict(
+                self._saddle_results, serializable=serializable
+            )
         return results

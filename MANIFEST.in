@@ -1,0 +1,5 @@
+include LICENSE.txt README.md pyproject.toml
+prune tests
+prune docs
+prune benchmarks
+exclude environment.yaml

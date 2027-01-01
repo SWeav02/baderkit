@@ -50,7 +50,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           
       - name: Install dependencies
-        run: uv sync --extra dev
+        run: uv sync --extra test
         
       # --editable is needed because we need test files too
       # - name: Install BaderKit

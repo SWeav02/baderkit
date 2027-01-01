@@ -4,7 +4,6 @@ import itertools
 import logging
 import math
 import time
-from copy import deepcopy
 from enum import Enum
 from functools import cached_property
 from pathlib import Path
@@ -14,8 +13,6 @@ import numpy as np
 from numpy.typing import NDArray
 from pymatgen.electronic_structure.core import Spin
 from pymatgen.io.vasp import VolumetricData
-from scipy.ndimage import label, spline_filter, zoom
-from scipy.spatial import Voronoi
 
 from baderkit.global_numba.basic import get_transforms_in_radius
 from baderkit.global_numba.file_parsers import (
@@ -109,18 +106,16 @@ class Grid(VolumetricData):
         spin_system: str = "not polarized",
         **kwargs,
     ):
-        # The following is copied directly from pymatgen, but replaces their
-        # creation of a RegularGridInterpolator to avoid some overhead
-        structure = Structure.from_dict(
-            structure.as_dict()
-        )  # convert to baderkit structure
+        # Avoid round-tripping if already a baderkit Structure
+        if not isinstance(structure, Structure):
+            structure = Structure.from_dict(structure.as_dict())
 
         self.structure = structure
 
         self.is_spin_polarized = len(data) >= 2
         self.is_soc = len(data) >= 4
-        # convert data to numpy arrays in case they were jsanitized as lists
-        self.data = {k: np.array(v) for k, v in data.items()}
+        # Avoid deep-copying arrays when they are already ndarrays
+        self.data = {k: np.asarray(v) for k, v in data.items()}
         self.dim = self.data["total"].shape
         self.data_aug = data_aug or {}
         self.ngridpts = self.dim[0] * self.dim[1] * self.dim[2]
@@ -160,6 +155,8 @@ class Grid(VolumetricData):
         self._reset_cache()
 
     def _reset_cache(self):
+        self._shape = None
+        self._cubic_spline_coeffs = None
         self._grid_indices = None
         self._flat_grid_indices = None
         self._point_dists = None
@@ -217,7 +214,9 @@ class Grid(VolumetricData):
             The number of points along each axis of the grid.
 
         """
-        return np.array(self.total.shape)
+        if self._shape is None:
+            self._shape = np.array(self.total.shape)
+        return self._shape
 
     @property
     def matrix(self) -> NDArray[float]:
@@ -266,6 +265,8 @@ class Grid(VolumetricData):
     @property
     def cubic_spline_coeffs(self) -> NDArray[float]:
         if self._cubic_spline_coeffs is None:
+            from scipy.ndimage import spline_filter
+
             self._cubic_spline_coeffs = spline_filter(
                 self.total, order=3, mode="grid-wrap"
             )
@@ -392,6 +393,8 @@ class Grid(VolumetricData):
         # full voronoi cell.
         voxel_positions = np.array(list(itertools.product([-2, -1, 0, 1, 2], repeat=3)))
         center = math.floor(len(voxel_positions) / 2)
+        from scipy.spatial import Voronoi
+
         cart_positions = self.grid_to_cart(voxel_positions)
         voronoi = Voronoi(cart_positions)
         site_neighbors = []
@@ -591,17 +594,28 @@ class Grid(VolumetricData):
             Value from self.data (potentially interpolated) corresponding to
             the point (x, y, z).
         """
+        from baderkit.global_numba.interpolation import interpolate_point
+
         if method == "cubic":
             data = self.cubic_spline_coeffs
         else:
             data = self.total
 
-        interpolator = Interpolator(
-            data=data,
-            method=method,
+        if method == "nearest":
+            method_int = 0
+        elif method == "linear":
+            method_int = 1
+        elif method == "cubic":
+            method_int = 2
+        else:
+            raise ValueError(
+                f"Unknown interpolation method '{method}'. Choose 'nearest', 'linear', or 'cubic'."
+            )
+        return interpolate_point(
+            np.asarray((x, y, z), dtype=np.float64),
+            method_int,
+            data,
         )
-        # interpolate value
-        return interpolator([x, y, z])[0]
 
     def values_at(
         self,
@@ -749,7 +763,7 @@ class Grid(VolumetricData):
         x, y, z = scaling_matrix
         # duplicate data
         self.total = self._tile_data(self.total, scaling_matrix)
-        if self.diff:
+        if self.diff is not None:
             new_diff = self._tile_data(self.diff, scaling_matrix)
             self.diff = new_diff
 
@@ -795,11 +809,13 @@ class Grid(VolumetricData):
         """
         return Grid(
             structure=self.structure.copy(),
-            data=self.data.copy(),
+            data={k: v.copy() for k, v in self.data.items()},
             data_aug=self.data_aug.copy(),
             source_format=self.source_format,
             data_type=self.data_type,
             distance_matrix=self._distance_matrix.copy(),
+            sig_figs=self.sig_figs,
+            spin_system=self.spin_system,
         )
 
     def regrid(
@@ -842,6 +858,8 @@ class Grid(VolumetricData):
         # get the factor to zoom by
         zoom_factor = new_shape / shape
 
+        from scipy.ndimage import zoom
+
         # zoom each piece of data
         new_data = {}
         for key, data in self.data.items():
@@ -850,7 +868,14 @@ class Grid(VolumetricData):
             )
 
         # TODO: Add augment data?
-        return Grid(structure=self.structure, data=new_data)
+        return Grid(
+            structure=self.structure.copy(),
+            data=new_data,
+            data_type=self.data_type,
+            source_format=self.source_format,
+            sig_figs=self.sig_figs,
+            spin_system=self.spin_system,
+        )
 
     def split_to_spin(self) -> tuple[Self, Self]:
         """
@@ -907,6 +932,7 @@ class Grid(VolumetricData):
             data_aug=aug_up_data,
             data_type=self.data_type,
             source_format=self.source_format,
+            sig_figs=self.sig_figs,
             spin_system="up",
         )
         spin_down_grid = Grid(
@@ -915,6 +941,7 @@ class Grid(VolumetricData):
             data_aug=aug_down_data,
             data_type=self.data_type,
             source_format=self.source_format,
+            sig_figs=self.sig_figs,
             spin_system="down",
         )
 
@@ -924,97 +951,97 @@ class Grid(VolumetricData):
     def label(input: NDArray, structure: NDArray = np.ones([3, 3, 3])) -> NDArray[int]:
         """
         Uses scipy's ndimage package to label an array, and corrects for
-        periodic boundaries
-
-        Parameters
-        ----------
-        input : NDArray
-            The array to label.
-        structure : NDArray, optional
-            The structureing elemetn defining feature connections.
-            The default is np.ones([3, 3, 3]).
-
-        Returns
-        -------
-        NDArray[int]
-            An array of the same shape as the original with labels for each unique
-            feature.
-
+        periodic boundaries using boundary union-find and a 1D LUT remap.
         """
+        from scipy.ndimage import label as nd_label
 
         if structure is not None:
-            labeled_array, _ = label(input, structure)
-            if len(np.unique(labeled_array)) == 1:
-                # there is one feature or no features
-                return labeled_array
-            # Features connected through opposite sides of the unit cell should
-            # have the same label, but they don't currently. To handle this, we
-            # pad our featured grid, re-label it, and check if the new labels
-            # contain multiple of our previous labels.
-            padded_featured_grid = np.pad(labeled_array, 1, "wrap")
-            relabeled_array, label_num = label(padded_featured_grid, structure)
+            labeled_array, num_features = nd_label(input, structure)
+            conn_struct = np.asarray(structure, dtype=bool)
         else:
-            labeled_array, _ = label(input)
-            padded_featured_grid = np.pad(labeled_array, 1, "wrap")
-            relabeled_array, label_num = label(padded_featured_grid)
+            labeled_array, num_features = nd_label(input)
+            conn_struct = np.zeros((3, 3, 3), dtype=bool)
+            conn_struct[1, 1, 1] = True
+            conn_struct[0, 1, 1] = conn_struct[2, 1, 1] = True
+            conn_struct[1, 0, 1] = conn_struct[1, 2, 1] = True
+            conn_struct[1, 1, 0] = conn_struct[1, 1, 2] = True
 
-        # We want to keep track of which features are connected to each other
-        unique_connections = [[] for i in range(len(np.unique(labeled_array)))]
+        if num_features <= 1:
+            return labeled_array
 
-        for i in np.unique(relabeled_array):
-            # for i in range(label_num):
-            # Get the list of features that are in this super feature
-            mask = relabeled_array == i
-            connected_features = list(np.unique(padded_featured_grid[mask]))
-            # Iterate over these features. If they exist in a connection that we
-            # already have, we want to extend the connection to include any other
-            # features in this super feature
-            for j in connected_features:
+        parent = np.arange(num_features + 1, dtype=np.int64)
 
-                unique_connections[j].extend([k for k in connected_features if k != j])
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
 
-                unique_connections[j] = list(np.unique(unique_connections[j]))
+        def union_pair(a, b):
+            ra = find(a)
+            rb = find(b)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
 
-        # create set/list to keep track of which features have already been connected
-        # to others and the full list of connections
-        already_connected = set()
-        reduced_connections = []
+        def _merge_slices(a_slice, b_slice):
+            valid = (a_slice > 0) & (b_slice > 0)
+            if not np.any(valid):
+                return
+            pairs = np.unique(np.column_stack((a_slice[valid], b_slice[valid])), axis=0)
+            for la, lb in pairs:
+                union_pair(int(la), int(lb))
 
-        # loop over each shared connection
-        for i in range(len(unique_connections)):
-            if i in already_connected:
-                # we've already done these connections, so we skip
+        nx, ny, nz = labeled_array.shape
+        for di, dj, dk in itertools.product((-1, 0, 1), repeat=3):
+            if (di, dj, dk) <= (0, 0, 0):
                 continue
-            # create sets of connections to compare with as we add more
-            connections = set()
-            new_connections = set(unique_connections[i])
-            while connections != new_connections:
-                # loop over the connections we've found so far. As we go, add
-                # any features we encounter to our set.
-                connections = new_connections.copy()
-                for j in connections:
-                    already_connected.add(j)
-                    new_connections.update(unique_connections[j])
-
-            # If we found any connections, append them to our list of reduced connections
-            if connections:
-                reduced_connections.append(sorted(new_connections))
-
-        # For each set of connections in our reduced set, relabel all values to
-        # the lowest one.
-        for connections in reduced_connections:
-            connected_features = np.unique(connections)
-            lowest_idx = connected_features[0]
-            for higher_idx in connected_features[1:]:
-                labeled_array = np.where(
-                    labeled_array == higher_idx, lowest_idx, labeled_array
+            if not conn_struct[di + 1, dj + 1, dk + 1]:
+                continue
+            if di == 1:
+                _merge_slices(
+                    labeled_array[nx - 1 : nx, :, :],
+                    np.roll(labeled_array[0:1, :, :], (-dj, -dk), axis=(1, 2)),
+                )
+            elif di == -1:
+                _merge_slices(
+                    labeled_array[0:1, :, :],
+                    np.roll(labeled_array[nx - 1 : nx, :, :], (-dj, -dk), axis=(1, 2)),
+                )
+            if dj == 1:
+                _merge_slices(
+                    labeled_array[:, ny - 1 : ny, :],
+                    np.roll(labeled_array[:, 0:1, :], (-di, -dk), axis=(0, 2)),
+                )
+            elif dj == -1:
+                _merge_slices(
+                    labeled_array[:, 0:1, :],
+                    np.roll(labeled_array[:, ny - 1 : ny, :], (-di, -dk), axis=(0, 2)),
+                )
+            if dk == 1:
+                _merge_slices(
+                    labeled_array[:, :, nz - 1 : nz],
+                    np.roll(labeled_array[:, :, 0:1], (-di, -dj), axis=(0, 1)),
+                )
+            elif dk == -1:
+                _merge_slices(
+                    labeled_array[:, :, 0:1],
+                    np.roll(labeled_array[:, :, nz - 1 : nz], (-di, -dj), axis=(0, 1)),
                 )
 
-        # Now we reduce the feature labels so that they start at 0
-        for i, j in enumerate(np.unique(labeled_array)):
-            labeled_array = np.where(labeled_array == j, i, labeled_array)
+        lut = np.zeros(num_features + 1, dtype=labeled_array.dtype)
+        root_to_new = {}
+        next_label = 1
+        for i in range(1, num_features + 1):
+            r = find(i)
+            if r not in root_to_new:
+                root_to_new[r] = next_label
+                next_label += 1
+            lut[i] = root_to_new[r]
 
-        return labeled_array
+        return lut[labeled_array]
 
     def linear_add(self, other: Self, scale_factor=1.0) -> Self:
         """
@@ -1043,15 +1070,19 @@ class Grid(VolumetricData):
                 "Data have different keys! Maybe one is spin-polarized and the other is not?"
             )
 
-        # To add checks
         data = {}
         for k in self.data:
             data[k] = self.data[k] + scale_factor * other.data[k]
 
-        new = deepcopy(self)
-        new.data = data.copy()
-        new.data_aug = {}  # TODO: Can this be added somehow?
-        return new
+        return Grid(
+            structure=self.structure.copy(),
+            data=data,
+            data_aug={},
+            source_format=self.source_format,
+            data_type=self.data_type,
+            sig_figs=max(self.sig_figs, other.sig_figs),
+            spin_system=self.spin_system,
+        )
 
     ###########################################################################
     # The following is a series of methods that are useful for converting between
@@ -1138,9 +1169,7 @@ class Grid(VolumetricData):
             Fractional coordinates as an Nx3 Array.
 
         """
-        inverse_matrix = np.linalg.inv(self.matrix)
-
-        return cart_coords @ inverse_matrix
+        return cart_coords @ self.structure.lattice.inv_matrix
 
     def cart_to_grid(self, cart_coords: NDArray | list) -> NDArray[int]:
         """
@@ -1279,7 +1308,7 @@ class Grid(VolumetricData):
         grid_file = Path(grid_file)
 
         data_type = DataType(data_type) if data_type is not None else None
-        is_elf = data_type.is_elf if data_type is not None else None
+        is_elf = data_type.is_elf() if data_type is not None else None
 
         # check that file exists
         assert grid_file.exists(), f"No file with name {grid_file} found in directory"
@@ -1306,6 +1335,7 @@ class Grid(VolumetricData):
             data_type=data_type,
             source_format=Format.vasp,
             sig_figs=sig_figs,
+            spin_system=spin_system,
             **kwargs,
         )
 
@@ -1340,7 +1370,7 @@ class Grid(VolumetricData):
         # make sure path is a Path object
         grid_file = Path(grid_file)
         data_type = DataType(data_type) if data_type is not None else None
-        is_elf = data_type.is_elf if data_type is not None else None
+        is_elf = data_type.is_elf() if data_type is not None else None
         # check that file exists
         assert grid_file.exists(), f"No file with name {grid_file} found in directory"
         structure, data, ion_charges, origin, sig_figs, is_elf = read_cube(
@@ -1392,7 +1422,7 @@ class Grid(VolumetricData):
         # make sure path is a Path object
         grid_file = Path(grid_file)
         data_type = DataType(data_type) if data_type is not None else None
-        is_elf = data_type.is_elf if data_type is not None else None
+        is_elf = data_type.is_elf() if data_type is not None else None
         # check that file exists
         assert grid_file.exists(), f"No file with name {grid_file} found in directory"
         structure, data, origin, sig_figs, is_elf = read_xsf(
@@ -1453,7 +1483,7 @@ class Grid(VolumetricData):
         logging.info(f"Loading {grid_file}")
         t0 = time.time()
         data_type = DataType(data_type) if data_type is not None else None
-        is_elf = data_type.is_elf if data_type is not None else None
+        is_elf = data_type.is_elf() if data_type is not None else None
         # make sure path is a Path object
         geometry_file = Path(geometry_file)
         grid_file = Path(grid_file)
@@ -1476,7 +1506,7 @@ class Grid(VolumetricData):
             structure=structure,
             data=data,
             data_type=data_type,
-            source_format=Format.xsf,
+            source_format=Format.elk,
             sig_figs=sig_figs,
             **kwargs,
         )
