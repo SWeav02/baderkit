@@ -64,7 +64,7 @@ dependencies = [
 [project.optional-dependencies]
 gui = [
     "pyvista>=0.47.0,<=0.49.3",
-    "pyvistaqt>=0.6.0,<=0.14.1",
+    "pyvistaqt>=0.6.0,<=0.14.2",
     "qtpy>=2.0.0,<3.0",
     "PyQt5"
 ]
