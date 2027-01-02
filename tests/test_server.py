@@ -1037,3 +1037,80 @@ def test_favicon_transform_grid_auto_output_and_hpc_console(live_server, tmp_pat
     after_log = srv.workspace.get_console()
     assert len(after_log) > before_len
     assert any("HPC" in str(e.get("title", "")) for e in after_log[before_len:])
+
+
+def test_elf_radii_summary_and_tab_grids_manager(live_server):
+    _, base, token = live_server
+
+    # 1. Open CHGCAR only (no reference yet), then attach ELFCAR via POST /api/tabs/{id}/grids
+    with _req(
+        base,
+        "/api/tabs/open",
+        token=token,
+        method="POST",
+        body={"charge_path": str(TEST_CHGCAR)},
+    ) as ro:
+        tab = json.loads(ro.read().decode("utf-8"))["tab"]
+        tab_id = tab["id"]
+        assert tab["grids"]["charge_grid"]["name"] == "CHGCAR"
+
+    with _req(
+        base,
+        f"/api/tabs/{tab_id}/grids",
+        token=token,
+        method="POST",
+        body={"role": "reference_grid", "path": str(TEST_ELFCAR)},
+    ) as rg:
+        updated = json.loads(rg.read().decode("utf-8"))["tab"]
+        assert updated["grids"]["reference_grid"]["name"] == "ELFCAR"
+
+    # 2. Run elf_radii synchronously via backend helper -> summary & tables populated
+    tab_obj = _get_tab_from_server(base, token, tab_id)
+    assert tab_obj["grids"]["reference_grid"]["name"] == "ELFCAR"
+
+    with _req(
+        base,
+        f"/api/tabs/{tab_id}/analyze",
+        token=token,
+        method="POST",
+        body={"analysis_type": "elf_radii", "params": {}},
+    ) as ra:
+        job_id = json.loads(ra.read().decode("utf-8"))["job"]["id"]
+
+    import time
+
+    for _ in range(120):
+        with _req(base, "/api/jobs", token=token) as rj:
+            jobs = json.loads(rj.read().decode("utf-8"))["jobs"]
+        st = next((j for j in jobs if j["id"] == job_id), None)
+        if st and st["status"] in ("completed", "failed"):
+            assert st["status"] == "completed", st.get("error")
+            break
+        time.sleep(0.25)
+    else:
+        pytest.fail("elf_radii job timed out")
+
+    with _req(base, f"/api/tabs/{tab_id}/results", token=token) as rr:
+        res = json.loads(rr.read().decode("utf-8"))
+        assert res["summary"]["n_atoms"] == 3
+        assert res["summary"]["n_bonds"] > 0
+        assert res["summary"]["mean_atom_radius"] > 0
+        assert len(res["tables"]["atom_radii"]) == 3
+        assert len(res["tables"]["bond_radii"]) > 0
+
+    # 3. Clear optional reference_grid -> falls back to charge_grid
+    with _req(
+        base,
+        f"/api/tabs/{tab_id}/grids",
+        token=token,
+        method="POST",
+        body={"role": "reference_grid", "path": None},
+    ) as rc:
+        cleared = json.loads(rc.read().decode("utf-8"))["tab"]
+        assert cleared["grids"]["reference_grid"]["name"] == "CHGCAR"
+
+
+def _get_tab_from_server(base: str, token: str, tab_id: str) -> dict:
+    with _req(base, "/api/tabs", token=token) as rt:
+        tabs = json.loads(rt.read().decode("utf-8"))["tabs"]
+    return next(t for t in tabs if t["id"] == tab_id)

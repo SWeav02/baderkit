@@ -1316,23 +1316,75 @@ def extract_basin_boundary_surface(
     lattice: NDArray,
     vacuum_label: int,
     smooth: bool = True,
-    smooth_iterations: int = 16,
-    sigma: float = 1.15,
+    smooth_iterations: int = 8,
+    sigma: float = 0.70,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.uint32]]:
     """
-    Extract a smooth single-sheet 2D basin boundary surface using per-basin
-    Gaussian-smoothed probability fields and Marching Tetrahedra (matching
-    isosurface smoothness). Falls back to smoothed dual-cell quads when there
-    are more than 64 unique (basin, periodic image) regions.
+    Extract a smooth single-sheet 2D basin boundary surface using periodically
+    image-shifted Gaussian-smoothed probability fields and Marching Tetrahedra.
+
+    Padding periodically across unit-cell faces with unwrapped periodic image
+    vectors ensures surfaces meet all 6 faces seamlessly with zero edge gaps or
+    nearest-neighbor warping, and trilinear centroid evaluation aligns
+    triple-junction intersections tightly with 1D Morse paths.
     """
     lbl = np.ascontiguousarray(labels)
     img = np.ascontiguousarray(images)
     lat = np.ascontiguousarray(lattice, dtype=np.float64)
     vac = int(vacuum_label)
 
-    keys = lbl.astype(np.int32) * 32 + img.astype(np.int32)
-    keys[lbl == vac] = -1
-    uniq = np.unique(keys)
+    nx, ny, nz = (int(lbl.shape[0]), int(lbl.shape[1]), int(lbl.shape[2]))
+    full_shape = (nx, ny, nz)
+
+    sig = float(sigma)
+    halo = max(2, int(np.ceil(3.0 * sig)))
+    pad_lo = max(3, halo)
+    pad_hi = pad_lo + 1  # closed unit cell covers [pad_lo : pad_lo + n + 1]
+    pnx, pny, pnz = nx + pad_lo + pad_hi, ny + pad_lo + pad_hi, nz + pad_lo + pad_hi
+    cell_nx, cell_ny, cell_nz = nx + 1, ny + 1, nz + 1
+
+    # Unwrapped periodic indices & wrap vectors:
+    # verified convention: v_unwrapped(i) = INT_TO_IMAGE[img[i % n]] + (i // n)
+    ix = np.arange(-pad_lo, nx + pad_hi, dtype=np.int64)
+    iy = np.arange(-pad_lo, ny + pad_hi, dtype=np.int64)
+    iz = np.arange(-pad_lo, nz + pad_hi, dtype=np.int64)
+    wx, mx = np.divmod(ix, nx)
+    wy, my = np.divmod(iy, ny)
+    wz, mz = np.divmod(iz, nz)
+
+    lbl_p = lbl[np.ix_(mx, my, mz)].astype(np.int32)
+    img_p = img[np.ix_(mx, my, mz)].astype(np.int32)
+    valid = (lbl_p != vac) & (img_p >= 0) & (img_p < 27)
+    safe_img = np.where(valid, img_p, 0)
+    lut = np.asarray(INT_TO_IMAGE, dtype=np.int32)
+    v0 = lut[safe_img, 0] + wx[:, None, None].astype(np.int32)
+    v1 = lut[safe_img, 1] + wy[None, :, None].astype(np.int32)
+    v2 = lut[safe_img, 2] + wz[None, None, :].astype(np.int32)
+    v_min = (
+        min(int(v0[valid].min()), int(v1[valid].min()), int(v2[valid].min()))
+        if np.any(valid)
+        else 0
+    )
+    v_max = (
+        max(int(v0[valid].max()), int(v1[valid].max()), int(v2[valid].max()))
+        if np.any(valid)
+        else 0
+    )
+    span = max(1, v_max - v_min + 1)
+    pad_keys = (
+        lbl_p * (span * span * span)
+        + (v0 - v_min) * (span * span)
+        + (v1 - v_min) * span
+        + (v2 - v_min)
+    )
+    pad_keys[~valid] = -1
+
+    cell_keys = pad_keys[
+        pad_lo : pad_lo + cell_nx,
+        pad_lo : pad_lo + cell_ny,
+        pad_lo : pad_lo + cell_nz,
+    ]
+    uniq = np.unique(cell_keys)
     uniq = uniq[uniq >= 0]
     k_count = len(uniq)
     if k_count < 2:
@@ -1346,17 +1398,57 @@ def extract_basin_boundary_surface(
             lat,
             vac,
             smooth=smooth,
-            smooth_iterations=max(24, smooth_iterations),
+            smooth_iterations=max(16, smooth_iterations),
         )
 
-    from scipy.ndimage import gaussian_filter
+    from scipy.ndimage import gaussian_filter, map_coordinates
 
-    nx, ny, nz = lbl.shape
-    full_shape = (int(nx), int(ny), int(nz))
-    probs = np.empty((k_count, nx, ny, nz), dtype=np.float32)
+    probs = np.zeros((k_count, cell_nx, cell_ny, cell_nz), dtype=np.float32)
+    bboxes: list[tuple[int, int, int, int, int, int] | None] = [None] * k_count
+
     for idx, k_val in enumerate(uniq):
-        probs[idx] = gaussian_filter(
-            (keys == k_val).astype(np.float32), sigma=float(sigma), mode="nearest"
+        hit = pad_keys == k_val
+        if not np.any(hit):
+            continue
+        xs = np.flatnonzero(hit.any(axis=(1, 2)))
+        ys = np.flatnonzero(hit.any(axis=(0, 2)))
+        zs = np.flatnonzero(hit.any(axis=(0, 1)))
+        px0, px1 = max(0, int(xs[0]) - halo), min(pnx, int(xs[-1]) + halo + 1)
+        py0, py1 = max(0, int(ys[0]) - halo), min(pny, int(ys[-1]) + halo + 1)
+        pz0, pz1 = max(0, int(zs[0]) - halo), min(pnz, int(zs[-1]) + halo + 1)
+
+        sm = gaussian_filter(
+            hit[px0:px1, py0:py1, pz0:pz1].astype(np.float32),
+            sigma=sig,
+            mode="constant",
+            cval=0.0,
+        )
+        # Overlap between filtered box [px0..px1) and closed cell [pad_lo..pad_lo+cell_n)
+        cx0 = max(px0, pad_lo)
+        cx1 = min(px1, pad_lo + cell_nx)
+        cy0 = max(py0, pad_lo)
+        cy1 = min(py1, pad_lo + cell_ny)
+        cz0 = max(pz0, pad_lo)
+        cz1 = min(pz1, pad_lo + cell_nz)
+        if cx1 <= cx0 or cy1 <= cy0 or cz1 <= cz0:
+            continue
+        probs[
+            idx,
+            cx0 - pad_lo : cx1 - pad_lo,
+            cy0 - pad_lo : cy1 - pad_lo,
+            cz0 - pad_lo : cz1 - pad_lo,
+        ] = sm[
+            cx0 - px0 : cx1 - px0,
+            cy0 - py0 : cy1 - py0,
+            cz0 - pz0 : cz1 - pz0,
+        ]
+        bboxes[idx] = (
+            cx0 - pad_lo,
+            cx1 - pad_lo,
+            cy0 - pad_lo,
+            cy1 - pad_lo,
+            cz0 - pad_lo,
+            cz1 - pad_lo,
         )
 
     try:
@@ -1371,23 +1463,35 @@ def extract_basin_boundary_surface(
     all_n: list[NDArray[np.float32]] = []
     all_i: list[NDArray[np.uint32]] = []
     v_offset = 0
+    iters = max(0, int(smooth_iterations)) if smooth else 0
 
     for idx in range(k_count):
-        active = probs[idx] > 0.01
-        if not np.any(active):
+        bb = bboxes[idx]
+        if bb is None:
             continue
-        xs = np.flatnonzero(active.any(axis=(1, 2)))
-        ys = np.flatnonzero(active.any(axis=(0, 2)))
-        zs = np.flatnonzero(active.any(axis=(0, 1)))
-        x0, x1 = max(0, int(xs[0]) - 2), min(nx, int(xs[-1]) + 3)
-        y0, y1 = max(0, int(ys[0]) - 2), min(ny, int(ys[-1]) + 3)
-        z0, z1 = max(0, int(zs[0]) - 2), min(nz, int(zs[-1]) + 3)
+        x0, x1, y0, y1, z0, z1 = bb
+        x0, x1 = max(0, x0 - 1), min(cell_nx, x1 + 1)
+        y0, y1 = max(0, y0 - 1), min(cell_ny, y1 + 1)
+        z0, z1 = max(0, z0 - 1), min(cell_nz, z1 + 1)
 
-        # Max probability of all OTHER basins inside this ROI
+        # Only regions whose filtered bbox overlaps this ROI can compete here
+        overlapping = [
+            j
+            for j in range(k_count)
+            if j != idx
+            and bboxes[j] is not None
+            and bboxes[j][0] < x1
+            and bboxes[j][1] > x0
+            and bboxes[j][2] < y1
+            and bboxes[j][3] > y0
+            and bboxes[j][4] < z1
+            and bboxes[j][5] > z0
+        ]
+        if not overlapping:
+            continue
+
         others = np.full((x1 - x0, y1 - y0, z1 - z0), -1.0, dtype=np.float32)
-        for j in range(k_count):
-            if j == idx:
-                continue
+        for j in overlapping:
             np.maximum(others, probs[j, x0:x1, y0:y1, z0:z1], out=others)
         diff = probs[idx, x0:x1, y0:y1, z0:z1] - others
         if float(diff.min()) >= 0.0 or float(diff.max()) <= 0.0:
@@ -1400,8 +1504,8 @@ def extract_basin_boundary_surface(
             full_shape=full_shape,
             origin=(x0, y0, z0),
             periodic_pad=False,
-            smooth=smooth,
-            smooth_iterations=smooth_iterations,
+            smooth=smooth and iters > 0,
+            smooth_iterations=iters,
             cap_boundary=False,
         )
         if len(verts) == 0 or len(indices) == 0:
@@ -1411,13 +1515,17 @@ def extract_basin_boundary_surface(
         cents = (verts[tris[:, 0]] + verts[tris[:, 1]] + verts[tris[:, 2]]) * (
             1.0 / 3.0
         )
-        fc = np.clip(cents.astype(np.float64) @ inv_lat, 0.0, 0.999999)
-        ii = np.floor(fc[:, 0] * shape_f[0]).astype(np.int64)
-        jj = np.floor(fc[:, 1] * shape_f[1]).astype(np.int64)
-        kk = np.floor(fc[:, 2] * shape_f[2]).astype(np.int64)
-        pv = probs[:, ii, jj, kk]
-        top2 = np.argpartition(pv, -2, axis=0)[-2:]
-        keep = np.minimum(top2[0], top2[1]) == idx
+        fc = np.clip(cents.astype(np.float64) @ inv_lat, 0.0, 1.0)
+        coords = (fc * shape_f).T  # shape (3, n_tris)
+        # Keep triangle only for the smallest region index in the top-2 pair
+        # (no higher-probability competitor > idx if a lower-index competitor beats us)
+        comp_ids = [idx] + overlapping
+        pv = np.empty((len(comp_ids), len(tris)), dtype=np.float32)
+        for pos, j in enumerate(comp_ids):
+            pv[pos] = map_coordinates(probs[j], coords, order=1, mode="nearest")
+        top2_pos = np.argpartition(pv, -2, axis=0)[-2:]
+        ids_arr = np.asarray(comp_ids, dtype=np.int32)
+        keep = np.minimum(ids_arr[top2_pos[0]], ids_arr[top2_pos[1]]) == idx
         tris = tris[keep]
         if len(tris) == 0:
             continue

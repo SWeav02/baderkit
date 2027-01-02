@@ -938,7 +938,7 @@ class _BaderKitHandler(BaseHTTPRequestHandler):
                             extra_headers["X-Scalar-Max"] = str(float(finite.max()))
                         else:
                             extra_headers["X-Scalar-Min"] = str(float(iso))
-                            extra_headers["X-Scalar-Max"] = str(float(grid.total.max()))
+                            extra_headers["X-Scalar-Max"] = str(grid_max)
                     self._send_bytes(
                         mesh.to_binary(),
                         content_type="application/octet-stream",
@@ -950,8 +950,24 @@ class _BaderKitHandler(BaseHTTPRequestHandler):
                         if tab.analysis is None:
                             planes = []
                         else:
-                            if tab._voronoi_cache is None:
-                                tab._voronoi_cache = build_voronoi_planes(tab.analysis)
+                            b_key = tab.scene.bounds
+                            rep = (
+                                b_key.a_min,
+                                b_key.a_max,
+                                b_key.b_min,
+                                b_key.b_max,
+                                b_key.c_min,
+                                b_key.c_max,
+                                b_key.repeat_overlays,
+                            )
+                            if (
+                                tab._voronoi_cache is None
+                                or getattr(tab, "_voronoi_bkey", None) != rep
+                            ):
+                                tab._voronoi_cache = build_voronoi_planes(
+                                    tab.analysis, bounds=b_key
+                                )
+                                tab._voronoi_bkey = rep
                             planes = tab._voronoi_cache
                     self._send_json({"planes": planes})
                     return
@@ -960,8 +976,24 @@ class _BaderKitHandler(BaseHTTPRequestHandler):
                         if tab.analysis is None:
                             pts = {"points": []}
                         else:
-                            if tab._cp_cache is None:
-                                tab._cp_cache = build_critical_points(tab.analysis)
+                            b_key = tab.scene.bounds
+                            rep = (
+                                b_key.a_min,
+                                b_key.a_max,
+                                b_key.b_min,
+                                b_key.b_max,
+                                b_key.c_min,
+                                b_key.c_max,
+                                b_key.repeat_overlays,
+                            )
+                            if (
+                                tab._cp_cache is None
+                                or getattr(tab, "_cp_bkey", None) != rep
+                            ):
+                                tab._cp_cache = build_critical_points(
+                                    tab.analysis, bounds=b_key
+                                )
+                                tab._cp_bkey = rep
                             pts = tab._cp_cache
                     self._send_json(pts)
                     return
@@ -973,11 +1005,22 @@ class _BaderKitHandler(BaseHTTPRequestHandler):
                         if tab.analysis is None:
                             mesh = MeshBuffer.empty()
                         else:
-                            if mf_kind not in tab._manifold_cache:
-                                tab._manifold_cache[mf_kind] = build_manifold_surface(
-                                    tab.analysis, manifold=mf_kind
+                            b_key = tab.scene.bounds
+                            rep = (
+                                mf_kind,
+                                b_key.a_min,
+                                b_key.a_max,
+                                b_key.b_min,
+                                b_key.b_max,
+                                b_key.c_min,
+                                b_key.c_max,
+                                b_key.repeat_overlays,
+                            )
+                            if rep not in tab._manifold_cache:
+                                tab._manifold_cache[rep] = build_manifold_surface(
+                                    tab.analysis, manifold=mf_kind, bounds=b_key
                                 )
-                            mesh = tab._manifold_cache[mf_kind]
+                            mesh = tab._manifold_cache[rep]
                     self._send_bytes(
                         mesh.to_binary(),
                         content_type="application/octet-stream",
@@ -1852,6 +1895,79 @@ class _BaderKitHandler(BaseHTTPRequestHandler):
             return
 
         parts = [p for p in path.split("/") if p]
+        # POST /api/tabs/{id}/grids — attach, replace, or clear loaded grid roles
+        if len(parts) == 4 and parts[:2] == ["api", "tabs"] and parts[3] == "grids":
+            tab = ws.get_tab(parts[2], hydrate=False)
+            role = str(body.get("role") or "").strip()
+            if role not in ("charge_grid", "reference_grid", "total_charge_grid"):
+                raise ValueError(
+                    "Invalid grid role. Choose charge_grid, reference_grid, or total_charge_grid."
+                )
+            raw_path = str(body.get("path") or "").strip()
+            total_only = bool(body.get("total_only", True))
+            if not raw_path:
+                if role == "charge_grid":
+                    raise ValueError("Cannot remove the primary charge_grid.")
+                old_key = tab.grid_keys.pop(role, None)
+                if old_key:
+                    ws.grid_store.release(old_key)
+                if role == "reference_grid" and "charge_grid" in tab.grid_keys:
+                    ck = tab.grid_keys["charge_grid"]
+                    ws.grid_store.retain(ck)
+                    tab.grid_keys["reference_grid"] = ck
+                fallback_role = (
+                    "reference_grid"
+                    if "reference_grid" in tab.grid_keys
+                    else "charge_grid"
+                )
+                for surf in tab.scene.surfaces:
+                    if surf.grid_name == role:
+                        surf.grid_name = fallback_role
+                msg = f"Cleared {role} on {tab.title}"
+            else:
+                entry = ws.grid_store.load_file(raw_path, total_only=total_only)
+                new_key = entry.key
+                old_key = tab.grid_keys.get(role)
+                if old_key:
+                    ws.grid_store.release(old_key)
+                tab.grid_keys[role] = new_key
+                if role == "charge_grid":
+                    tab.kind = "grid"
+                    tab.structure = None
+                    if "reference_grid" not in tab.grid_keys:
+                        ws.grid_store.retain(new_key)
+                        tab.grid_keys["reference_grid"] = new_key
+                    if tab.scene.surfaces:
+                        s0 = tab.scene.surfaces[0]
+                        if s0.grid_name not in tab.grid_keys:
+                            s0.grid_name = "reference_grid"
+                        gmin, gmax = float(entry.meta["min"]), float(entry.meta["max"])
+                        if np.isfinite(gmin) and np.isfinite(gmax) and gmax > gmin:
+                            s0.iso_value = float(gmin + 0.25 * (gmax - gmin))
+                        s0.visible = True
+                msg = (
+                    f"Set {role} = {Path(raw_path).name} (shape {entry.meta['shape']})"
+                )
+            # Reset stale analysis state & caches when underlying grids change
+            tab.analysis = None
+            tab.analysis_type = None
+            tab.analysis_params = {}
+            tab.summary = {}
+            tab.tables = {}
+            if tab.grid_keys:
+                tab.kind = "grid"
+            tab._cp_cache = None
+            tab._voronoi_cache = None
+            tab._manifold_cache.clear()
+            srv.log_console("file", f"Updated Files — {tab.title}", msg)
+            self._send_json(
+                {
+                    "tab": tab.to_meta_dict(ws.grid_store),
+                    "workspace": ws.list_tabs(),
+                }
+            )
+            return
+
         if len(parts) == 4 and parts[:2] == ["api", "jobs"] and parts[3] == "cancel":
             ok = srv.jobs.cancel(parts[2])
             self._send_json({"cancelled": ok}, status=200 if ok else 404)

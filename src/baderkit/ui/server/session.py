@@ -134,6 +134,7 @@ class TabSession:
             entry = grid_store.get_entry(key)
             if entry is not None:
                 grids_meta[role] = {
+                    "name": Path(entry.path).name if entry.path else role,
                     "path": entry.path,
                     "shape": entry.meta["shape"],
                     "data_type": entry.meta["data_type"],
@@ -689,9 +690,72 @@ def extract_analysis_payload(
                 ]
             )
     elif analysis_type == "elf_radii":
-        radii = getattr(analysis, "bond_radii", None)
-        if radii is not None:
-            tables["radii"] = _json_safe(radii)
+        a_radii = getattr(analysis, "atom_radii", None)
+        a_types = getattr(analysis, "atom_bond_types", None)
+        st_r = getattr(analysis, "structure", None)
+        if st_r is not None and a_radii is not None:
+            atom_rows = []
+            for i, site in enumerate(st_r):
+                atom_rows.append(
+                    {
+                        "index": i,
+                        "label": getattr(site, "label", f"{site.specie.symbol}{i}"),
+                        "species": site.specie.symbol,
+                        "radius_ang": float(a_radii[i]) if i < len(a_radii) else None,
+                        "bond_type": (
+                            str(a_types[i])
+                            if a_types is not None and i < len(a_types)
+                            else None
+                        ),
+                        "frac": [round(float(x), 4) for x in site.frac_coords],
+                    }
+                )
+            tables["atom_radii"] = _json_safe(atom_rows)
+            summary["n_atoms"] = len(atom_rows)
+            valid_r = [float(x) for x in a_radii if x is not None and np.isfinite(x)]
+            if valid_r:
+                summary["mean_atom_radius"] = round(sum(valid_r) / len(valid_r), 4)
+
+        all_r = getattr(analysis, "all_radii", None)
+        all_t = getattr(analysis, "all_bond_types", None)
+        s_idx = getattr(analysis, "site_indices", None)
+        n_idx = getattr(analysis, "neigh_indices", None)
+        n_img = getattr(analysis, "neighbor_images", None)
+        if all_r is not None and s_idx is not None and n_idx is not None:
+            bond_rows = []
+            for i in range(len(all_r)):
+                si = int(s_idx[i])
+                ni = int(n_idx[i])
+                img_v = (
+                    [int(x) for x in n_img[i]]
+                    if n_img is not None and i < len(n_img)
+                    else [0, 0, 0]
+                )
+                bond_rows.append(
+                    {
+                        "site": si,
+                        "neighbor": ni,
+                        "site_species": (
+                            st_r[si].specie.symbol
+                            if st_r is not None and si < len(st_r)
+                            else "?"
+                        ),
+                        "neigh_species": (
+                            st_r[ni].specie.symbol
+                            if st_r is not None and ni < len(st_r)
+                            else "?"
+                        ),
+                        "radius_ang": float(all_r[i]),
+                        "bond_type": (
+                            str(all_t[i])
+                            if all_t is not None and i < len(all_t)
+                            else None
+                        ),
+                        "image": img_v,
+                    }
+                )
+            tables["bond_radii"] = _json_safe(bond_rows)
+            summary["n_bonds"] = len(bond_rows)
 
     return summary, tables
 
@@ -925,5 +989,42 @@ def format_analysis_console(
             "Critical points: "
             + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
         )
+
+    atom_radii = tables.get("atom_radii") or []
+    if atom_radii:
+        lines.append("")
+        lines.append(f"Atom Radii ({len(atom_radii)} sites):")
+        lines.append(f"{'#':>3}  {'Label':<8} {'Radius (Å)':>11}  {'Bond Type'}")
+        lines.append("-" * 44)
+        for r in atom_radii:
+            rad = (
+                f"{r['radius_ang']:11.4f}"
+                if r.get("radius_ang") is not None
+                else f"{'--':>11}"
+            )
+            lines.append(
+                f"{r['index']:>3}  {str(r.get('label', '')):<8} {rad}  {r.get('bond_type') or '—'}"
+            )
+    bond_radii = tables.get("bond_radii") or []
+    if bond_radii:
+        lines.append("")
+        lines.append(f"Bond Radii ({len(bond_radii)} bonds):")
+        lines.append(
+            f"{'Site':<8} {'Neigh':<8} {'Radius (Å)':>11}  {'Bond Type':<12} {'Image'}"
+        )
+        lines.append("-" * 58)
+        for r in bond_radii[:60]:
+            s_lbl = f"{r.get('site_species', '?')}{r.get('site', 0)}"
+            n_lbl = f"{r.get('neigh_species', '?')}{r.get('neighbor', 0)}"
+            rad = (
+                f"{r['radius_ang']:11.4f}"
+                if r.get("radius_ang") is not None
+                else f"{'--':>11}"
+            )
+            lines.append(
+                f"{s_lbl:<8} {n_lbl:<8} {rad}  {str(r.get('bond_type') or '—'):<12} {r.get('image')}"
+            )
+        if len(bond_radii) > 60:
+            lines.append(f"  ... ({len(bond_radii) - 60} more bonds)")
 
     return "\n".join(lines)

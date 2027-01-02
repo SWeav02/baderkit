@@ -37,6 +37,12 @@ class SupercellBounds:
     b_max: float = 1.0
     c_min: float = 0.0
     c_max: float = 1.0
+    repeat_atoms: bool = True
+    repeat_bonds: bool = True
+    repeat_polyhedra: bool = True
+    repeat_lattice: bool = True
+    repeat_isosurface: bool = True
+    repeat_overlays: bool = True
 
 
 @dataclass

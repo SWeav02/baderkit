@@ -154,6 +154,47 @@ def _get_covalent_radius(symbol: str) -> float:
     return _COVALENT_RADIUS_MAP.get(symbol, 1.0)
 
 
+def _is_bounds_expanded(bounds: SupercellBounds | None) -> bool:
+    if bounds is None:
+        return False
+    return not (
+        abs(float(bounds.a_min)) < 1e-6
+        and abs(float(bounds.a_max) - 1.0) < 1e-6
+        and abs(float(bounds.b_min)) < 1e-6
+        and abs(float(bounds.b_max) - 1.0) < 1e-6
+        and abs(float(bounds.c_min)) < 1e-6
+        and abs(float(bounds.c_max) - 1.0) < 1e-6
+    )
+
+
+def _iter_cell_shifts(bounds: SupercellBounds | None) -> list[tuple[int, int, int]]:
+    if bounds is None or not _is_bounds_expanded(bounds):
+        return [(0, 0, 0)]
+    ia_lo = int(np.floor(float(bounds.a_min) + 1e-6))
+    ia_hi = int(np.ceil(float(bounds.a_max) - 1e-6))
+    ib_lo = int(np.floor(float(bounds.b_min) + 1e-6))
+    ib_hi = int(np.ceil(float(bounds.b_max) - 1e-6))
+    ic_lo = int(np.floor(float(bounds.c_min) + 1e-6))
+    ic_hi = int(np.ceil(float(bounds.c_max) - 1e-6))
+    shifts = [
+        (ia, ib, ic)
+        for ia in range(ia_lo, max(ia_lo + 1, ia_hi))
+        for ib in range(ib_lo, max(ib_lo + 1, ib_hi))
+        for ic in range(ic_lo, max(ic_lo + 1, ic_hi))
+    ]
+    return shifts or [(0, 0, 0)]
+
+
+def _in_frac_bounds(
+    fc: NDArray[np.float64], bounds: SupercellBounds, eps: float = 1e-4
+) -> bool:
+    return (
+        bounds.a_min - eps <= fc[0] <= bounds.a_max + eps
+        and bounds.b_min - eps <= fc[1] <= bounds.b_max + eps
+        and bounds.c_min - eps <= fc[2] <= bounds.c_max + eps
+    )
+
+
 def build_atoms_and_bonds(
     structure,
     atom_style: AtomStyle | None = None,
@@ -170,6 +211,12 @@ def build_atoms_and_bonds(
     bounds = bounds or SupercellBounds()
     polyhedra_style = polyhedra_style or PolyhedraStyle()
 
+    unit_bounds = SupercellBounds()
+    atom_bounds = bounds if bounds.repeat_atoms else unit_bounds
+    bond_bounds = bounds if bounds.repeat_bonds else unit_bounds
+    poly_bounds = bounds if bounds.repeat_polyhedra else unit_bounds
+    cell_bounds = bounds if bounds.repeat_lattice else unit_bounds
+
     lattice = np.asarray(structure.lattice.matrix, dtype=np.float64)
     visible_set = (
         set(atom_style.visible_atoms)
@@ -177,25 +224,66 @@ def build_atoms_and_bonds(
         else set(range(len(structure)))
     )
 
-    eps = 1e-4
-    atoms_out = []
-    species_defaults: dict[str, dict[str, Any]] = {}
-    if atom_style.wrap_atoms:
-        i_range = range(int(np.floor(bounds.a_min)) - 1, int(np.ceil(bounds.a_max)) + 1)
-        j_range = range(int(np.floor(bounds.b_min)) - 1, int(np.ceil(bounds.b_max)) + 1)
-        k_range = range(int(np.floor(bounds.c_min)) - 1, int(np.ceil(bounds.c_max)) + 1)
-        shifts = list(itertools.product(i_range, j_range, k_range))
-    else:
-        shifts = [(0, 0, 0)]
+    def _collect_atoms(b: SupercellBounds) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if atom_style.wrap_atoms:
+            i_r = range(int(np.floor(b.a_min)) - 1, int(np.ceil(b.a_max)) + 1)
+            j_r = range(int(np.floor(b.b_min)) - 1, int(np.ceil(b.b_max)) + 1)
+            k_r = range(int(np.floor(b.c_min)) - 1, int(np.ceil(b.c_max)) + 1)
+            shifts = list(itertools.product(i_r, j_r, k_r))
+        else:
+            shifts = [(0, 0, 0)]
+        for idx, site in enumerate(structure):
+            if idx not in visible_set:
+                continue
+            symbol = site.specie.symbol
+            default_col = _rgb_hex(ATOM_COLORS.get(symbol, (0.8, 0.8, 0.8)))
+            try:
+                default_r = float(site.specie.atomic_radius or 1.0)
+            except Exception:
+                default_r = 1.0
+            base_color = atom_style.color_overrides.get(
+                str(idx),
+                atom_style.color_overrides.get(symbol, default_col),
+            )
+            radius = float(
+                atom_style.radius_overrides.get(
+                    str(idx), atom_style.radius_overrides.get(symbol, default_r)
+                )
+            )
+            base_frac = (
+                np.mod(site.frac_coords, 1.0)
+                if atom_style.wrap_atoms
+                else site.frac_coords
+            )
+            for sa, sb, sc in shifts:
+                fc = base_frac + np.array([sa, sb, sc], dtype=np.float64)
+                if atom_style.wrap_atoms and not _in_frac_bounds(fc, b):
+                    continue
+                cart = fc @ lattice
+                out.append(
+                    {
+                        "site_index": idx,
+                        "label": getattr(site, "label", f"{symbol}{idx}"),
+                        "species": symbol,
+                        "frac": [float(fc[0]), float(fc[1]), float(fc[2])],
+                        "position": [float(cart[0]), float(cart[1]), float(cart[2])],
+                        "radius": float(radius * atom_style.radii_scale),
+                        "color": base_color,
+                        "cov_radius": _get_covalent_radius(symbol),
+                    }
+                )
+        return out
 
-    for idx, site in enumerate(structure):
+    species_defaults: dict[str, dict[str, Any]] = {}
+    for site in structure:
         symbol = site.specie.symbol
-        default_col = _rgb_hex(ATOM_COLORS.get(symbol, (0.8, 0.8, 0.8)))
-        try:
-            default_r = float(site.specie.atomic_radius or 1.0)
-        except Exception:
-            default_r = 1.0
         if symbol not in species_defaults:
+            default_col = _rgb_hex(ATOM_COLORS.get(symbol, (0.8, 0.8, 0.8)))
+            try:
+                default_r = float(site.specie.atomic_radius or 1.0)
+            except Exception:
+                default_r = 1.0
             species_defaults[symbol] = {
                 "species": symbol,
                 "default_color": default_col,
@@ -203,52 +291,27 @@ def build_atoms_and_bonds(
                 "color": atom_style.color_overrides.get(symbol, default_col),
                 "radius": float(atom_style.radius_overrides.get(symbol, default_r)),
             }
-        if idx not in visible_set:
-            continue
-        base_color = atom_style.color_overrides.get(
-            str(idx),
-            atom_style.color_overrides.get(symbol, default_col),
-        )
-        radius = float(
-            atom_style.radius_overrides.get(
-                str(idx), atom_style.radius_overrides.get(symbol, default_r)
-            )
-        )
-        base_frac = (
-            np.mod(site.frac_coords, 1.0) if atom_style.wrap_atoms else site.frac_coords
-        )
-        for sa, sb, sc in shifts:
-            fc = base_frac + np.array([sa, sb, sc], dtype=np.float64)
-            if atom_style.wrap_atoms and not (
-                bounds.a_min - eps <= fc[0] <= bounds.a_max + eps
-                and bounds.b_min - eps <= fc[1] <= bounds.b_max + eps
-                and bounds.c_min - eps <= fc[2] <= bounds.c_max + eps
-            ):
-                continue
-            cart = fc @ lattice
-            atoms_out.append(
-                {
-                    "site_index": idx,
-                    "label": getattr(site, "label", f"{symbol}{idx}"),
-                    "species": symbol,
-                    "frac": [float(fc[0]), float(fc[1]), float(fc[2])],
-                    "position": [float(cart[0]), float(cart[1]), float(cart[2])],
-                    "radius": float(radius * atom_style.radii_scale),
-                    "color": base_color,
-                    "cov_radius": _get_covalent_radius(symbol),
-                }
-            )
+
+    atoms_out = _collect_atoms(atom_bounds)
+    bond_atoms = (
+        atoms_out if bond_bounds is atom_bounds else _collect_atoms(bond_bounds)
+    )
+    poly_atoms = (
+        atoms_out
+        if poly_bounds is atom_bounds
+        else (bond_atoms if poly_bounds is bond_bounds else _collect_atoms(poly_bounds))
+    )
 
     bonds_out = []
-    if bond_style.show and len(atoms_out) >= 2:
-        positions = np.array([a["position"] for a in atoms_out], dtype=np.float64)
-        cov_r = np.array([a["cov_radius"] for a in atoms_out], dtype=np.float64)
+    if bond_style.show and len(bond_atoms) >= 2:
+        positions = np.array([a["position"] for a in bond_atoms], dtype=np.float64)
+        cov_r = np.array([a["cov_radius"] for a in bond_atoms], dtype=np.float64)
         diff = positions[:, None, :] - positions[None, :, :]
         dists = np.linalg.norm(diff, axis=-1)
         cutoffs = bond_style.cutoff_scale * (cov_r[:, None] + cov_r[None, :])
         ii, jj = np.where(np.triu((dists > 1e-4) & (dists <= cutoffs), k=1))
         for i, j in zip(ii, jj):
-            a0, a1 = atoms_out[i], atoms_out[j]
+            a0, a1 = bond_atoms[i], bond_atoms[j]
             bonds_out.append(
                 {
                     "p1": a0["position"],
@@ -288,40 +351,31 @@ def build_atoms_and_bonds(
         (2, 6),
         (3, 7),
     ]
-    ia_lo, ia_hi = int(np.floor(bounds.a_min + 1e-6)), int(np.ceil(bounds.a_max - 1e-6))
-    ib_lo, ib_hi = int(np.floor(bounds.b_min + 1e-6)), int(np.ceil(bounds.b_max - 1e-6))
-    ic_lo, ic_hi = int(np.floor(bounds.c_min + 1e-6)), int(np.ceil(bounds.c_max - 1e-6))
     seen_edges: set[tuple[tuple[int, int, int], tuple[int, int, int]]] = set()
     lattice_edges = []
-    for ia in range(min(0, ia_lo), max(1, ia_hi)):
-        for ib in range(min(0, ib_lo), max(1, ib_hi)):
-            for ic in range(min(0, ic_lo), max(1, ic_hi)):
-                if not (
-                    ia_lo <= ia < ia_hi and ib_lo <= ib < ib_hi and ic_lo <= ic < ic_hi
-                ) and not (ia == 0 and ib == 0 and ic == 0):
-                    continue
-                sh = np.array([ia, ib, ic], dtype=np.float64)
-                cart_c = (base_corners + sh[None, :]) @ lattice
-                for e0, e1 in edge_pairs:
-                    k0 = (
-                        int(ia + base_corners[e0, 0]),
-                        int(ib + base_corners[e0, 1]),
-                        int(ic + base_corners[e0, 2]),
-                    )
-                    k1 = (
-                        int(ia + base_corners[e1, 0]),
-                        int(ib + base_corners[e1, 1]),
-                        int(ic + base_corners[e1, 2]),
-                    )
-                    ek = (k0, k1) if k0 < k1 else (k1, k0)
-                    if ek in seen_edges:
-                        continue
-                    seen_edges.add(ek)
-                    lattice_edges.append([cart_c[e0].tolist(), cart_c[e1].tolist()])
+    for ia, ib, ic in _iter_cell_shifts(cell_bounds):
+        sh = np.array([ia, ib, ic], dtype=np.float64)
+        cart_c = (base_corners + sh[None, :]) @ lattice
+        for e0, e1 in edge_pairs:
+            k0 = (
+                int(ia + base_corners[e0, 0]),
+                int(ib + base_corners[e0, 1]),
+                int(ic + base_corners[e0, 2]),
+            )
+            k1 = (
+                int(ia + base_corners[e1, 0]),
+                int(ib + base_corners[e1, 1]),
+                int(ic + base_corners[e1, 2]),
+            )
+            ek = (k0, k1) if k0 < k1 else (k1, k0)
+            if ek in seen_edges:
+                continue
+            seen_edges.add(ek)
+            lattice_edges.append([cart_c[e0].tolist(), cart_c[e1].tolist()])
 
     polyhedra_out = []
-    if polyhedra_style.show and atoms_out:
-        polyhedra_out = build_polyhedra(structure, atoms_out, polyhedra_style)
+    if polyhedra_style.show and poly_atoms:
+        polyhedra_out = build_polyhedra(structure, poly_atoms, polyhedra_style)
 
     # Strip internal cov_radius field from API payload
     for a in atoms_out:
@@ -466,39 +520,54 @@ def build_isosurface(
         data = sub_data
         origin = (x0, y0, z0)
         periodic_pad = False
-    elif bounds is not None:
+    elif (
+        bounds is not None and bounds.repeat_isosurface and _is_bounds_expanded(bounds)
+    ):
         fa0, fa1 = float(bounds.a_min), float(bounds.a_max)
         fb0, fb1 = float(bounds.b_min), float(bounds.b_max)
         fc0, fc1 = float(bounds.c_min), float(bounds.c_max)
-        if not (
-            abs(fa0) < 1e-6
-            and abs(fa1 - 1.0) < 1e-6
-            and abs(fb0) < 1e-6
-            and abs(fb1 - 1.0) < 1e-6
-            and abs(fc0) < 1e-6
-            and abs(fc1 - 1.0) < 1e-6
-        ):
-            nx, ny, nz = full_shape
-            ix0, ix1 = int(np.floor(fa0 * nx)), int(np.ceil(fa1 * nx))
-            iy0, iy1 = int(np.floor(fb0 * ny)), int(np.ceil(fb1 * ny))
-            iz0, iz1 = int(np.floor(fc0 * nz)), int(np.ceil(fc1 * nz))
-            if ix1 <= ix0:
-                ix1 = ix0 + 1
-            if iy1 <= iy0:
-                iy1 = iy0 + 1
-            if iz1 <= iz0:
-                iz1 = iz0 + 1
+        nx, ny, nz = full_shape
+        ix0, ix1 = int(np.floor(fa0 * nx)), int(np.ceil(fa1 * nx))
+        iy0, iy1 = int(np.floor(fb0 * ny)), int(np.ceil(fb1 * ny))
+        iz0, iz1 = int(np.floor(fc0 * nz)), int(np.ceil(fc1 * nz))
+        if ix1 <= ix0:
+            ix1 = ix0 + 1
+        if iy1 <= iy0:
+            iy1 = iy0 + 1
+        if iz1 <= iz0:
+            iz1 = iz0 + 1
+        len_x, len_y, len_z = (ix1 - ix0 + 1), (iy1 - iy0 + 1), (iz1 - iz0 + 1)
+        total_exp = len_x * len_y * len_z
+        auto_step = 1
+        if total_exp > 2_000_000:
+            auto_step = max(2, int(np.ceil((total_exp / 1_500_000) ** (1.0 / 3.0))))
+        if auto_step > 1:
+            tx = np.arange(ix0, ix1 + 1, auto_step) % nx
+            ty = np.arange(iy0, iy1 + 1, auto_step) % ny
+            tz = np.arange(iz0, iz1 + 1, auto_step) % nz
+            data = data[np.ix_(tx, ty, tz)]
+            full_shape = (
+                max(2, (nx + auto_step - 1) // auto_step),
+                max(2, (ny + auto_step - 1) // auto_step),
+                max(2, (nz + auto_step - 1) // auto_step),
+            )
+            origin = (ix0 // auto_step, iy0 // auto_step, iz0 // auto_step)
+            nx_s, ny_s, nz_s = full_shape
+            box_frac_bounds = (
+                origin[0] / nx_s,
+                (origin[0] + data.shape[0] - 1) / nx_s,
+                origin[1] / ny_s,
+                (origin[1] + data.shape[1] - 1) / ny_s,
+                origin[2] / nz_s,
+                (origin[2] + data.shape[2] - 1) / nz_s,
+            )
+            downsample = 1
+        else:
             tx = np.arange(ix0, ix1 + 1) % nx
             ty = np.arange(iy0, iy1 + 1) % ny
             tz = np.arange(iz0, iz1 + 1) % nz
-            # Auto-downsample very large repeat cells for snappy interactive updates
-            total_exp = len(tx) * len(ty) * len(tz)
-            if total_exp > 2_000_000:
-                auto_step = max(2, int(np.ceil((total_exp / 1_500_000) ** (1.0 / 3.0))))
-                downsample = max(downsample, auto_step)
             data = data[np.ix_(tx, ty, tz)]
             origin = (ix0, iy0, iz0)
-            periodic_pad = False
             box_frac_bounds = (
                 ix0 / nx,
                 ix1 / nx,
@@ -507,6 +576,7 @@ def build_isosurface(
                 iz0 / nz,
                 iz1 / nz,
             )
+        periodic_pad = False
 
     up = max(1, min(int(upsample), 3))
     step = max(1, int(downsample))
@@ -516,6 +586,16 @@ def build_isosurface(
         data = zoom(data, up, order=1)
         full_shape = tuple(s * up for s in full_shape)
         origin = tuple(o * up for o in origin)
+        if box_frac_bounds is not None:
+            nx_u, ny_u, nz_u = full_shape
+            box_frac_bounds = (
+                origin[0] / nx_u,
+                (origin[0] + data.shape[0] - 1) / nx_u,
+                origin[1] / ny_u,
+                (origin[1] + data.shape[1] - 1) / ny_u,
+                origin[2] / nz_u,
+                (origin[2] + data.shape[2] - 1) / nz_u,
+            )
     if step > 1 and min(data.shape) >= step * 4:
         data = data[::step, ::step, ::step]
         full_shape = (
@@ -1299,7 +1379,9 @@ def _marching_squares_segments(
     return segs
 
 
-def build_voronoi_planes(analysis) -> list[dict[str, Any]]:
+def build_voronoi_planes(
+    analysis, bounds: SupercellBounds | None = None
+) -> list[dict[str, Any]]:
     """
     Build exact clipped CCW Voronoi polygon facets from `ElfRadii.voronoi_planes`
     (or `Badelf.elf_radii.voronoi_planes`) using HalfspaceIntersection.
@@ -1440,13 +1522,37 @@ def build_voronoi_planes(analysis) -> list[dict[str, Any]]:
                         "corners": _facet_quad(center, nk),
                     }
                 )
+    if bounds is not None and bounds.repeat_overlays and _is_bounds_expanded(bounds):
+        shifts = _iter_cell_shifts(bounds)
+        if shifts != [(0, 0, 0)]:
+            base_planes = list(planes_out)
+            planes_out = []
+            for sa, sb, sc in shifts:
+                off = (np.array([sa, sb, sc], dtype=np.float64) @ lattice).tolist()
+                for p in base_planes:
+                    planes_out.append(
+                        {
+                            **p,
+                            "index": len(planes_out),
+                            "center": [
+                                p["center"][0] + off[0],
+                                p["center"][1] + off[1],
+                                p["center"][2] + off[2],
+                            ],
+                            "corners": [
+                                [c[0] + off[0], c[1] + off[1], c[2] + off[2]]
+                                for c in p["corners"]
+                            ],
+                        }
+                    )
     return planes_out
 
 
 def build_manifold_surface(
     analysis,
     manifold: str = "zero_flux",
-    smooth_iterations: int = 16,
+    smooth_iterations: int = 8,
+    bounds: SupercellBounds | None = None,
 ) -> MeshBuffer:
     """
     Build a smooth single-sheet 2D Morse manifold mesh:
@@ -1477,6 +1583,23 @@ def build_manifold_surface(
     )
     if len(verts) == 0:
         return MeshBuffer.empty()
+    if bounds is not None and bounds.repeat_overlays and _is_bounds_expanded(bounds):
+        shifts = _iter_cell_shifts(bounds)
+        if shifts != [(0, 0, 0)]:
+            all_v = []
+            all_n = []
+            all_i = []
+            nv = len(verts)
+            for k_s, (sa, sb, sc) in enumerate(shifts):
+                off = (np.array([sa, sb, sc], dtype=np.float64) @ lattice).astype(
+                    np.float32
+                )
+                all_v.append(verts + off[None, :])
+                all_n.append(normals)
+                all_i.append(indices + np.uint32(k_s * nv))
+            verts = np.concatenate(all_v, axis=0)
+            normals = np.concatenate(all_n, axis=0)
+            indices = np.concatenate(all_i, axis=0)
     return MeshBuffer(vertices=verts, normals=normals, indices=indices)
 
 
@@ -1507,7 +1630,9 @@ def _split_and_wrap_line_frac(p0, p1, eps=1e-12):
     return segs
 
 
-def build_critical_points(analysis) -> dict[str, Any]:
+def build_critical_points(
+    analysis, bounds: SupercellBounds | None = None
+) -> dict[str, Any]:
     """Extract critical-point markers and periodic Morse-graph connector segments."""
     points = []
     lattice = np.asarray(analysis.structure.lattice.matrix, dtype=np.float64)
@@ -1592,6 +1717,53 @@ def build_critical_points(analysis) -> dict[str, Any]:
     has_morse = bool(
         mg is not None and hasattr(mg, "edges") and any(connections.values())
     )
+    if bounds is not None and bounds.repeat_overlays and _is_bounds_expanded(bounds):
+        shifts = _iter_cell_shifts(bounds)
+        if shifts != [(0, 0, 0)]:
+            rep_pts = []
+            for sa, sb, sc in shifts:
+                sh_f = np.array([sa, sb, sc], dtype=np.float64)
+                sh_c = (sh_f @ lattice).tolist()
+                for pt in points:
+                    fc = np.mod(pt["frac"], 1.0) + sh_f
+                    if not _in_frac_bounds(fc, bounds):
+                        continue
+                    rep_pts.append(
+                        {
+                            **pt,
+                            "frac": [float(fc[0]), float(fc[1]), float(fc[2])],
+                            "position": [
+                                pt["position"][0] + sh_c[0],
+                                pt["position"][1] + sh_c[1],
+                                pt["position"][2] + sh_c[2],
+                            ],
+                        }
+                    )
+            points = rep_pts
+            for cname in list(connections.keys()):
+                base_segs = connections[cname]
+                if not base_segs:
+                    continue
+                rep_segs = []
+                for sa, sb, sc in shifts:
+                    sh_c = (np.array([sa, sb, sc], dtype=np.float64) @ lattice).tolist()
+                    for seg in base_segs:
+                        rep_segs.append(
+                            [
+                                [
+                                    seg[0][0] + sh_c[0],
+                                    seg[0][1] + sh_c[1],
+                                    seg[0][2] + sh_c[2],
+                                ],
+                                [
+                                    seg[1][0] + sh_c[0],
+                                    seg[1][1] + sh_c[1],
+                                    seg[1][2] + sh_c[2],
+                                ],
+                            ]
+                        )
+                connections[cname] = rep_segs
+
     return {
         "points": points,
         "connections": connections,

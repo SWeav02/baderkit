@@ -386,3 +386,60 @@ def test_expanded_bounds_atoms_lattice_and_isosurface():
     ext1 = m1.vertices.max(axis=0) - m1.vertices.min(axis=0)
     ext2 = m2.vertices.max(axis=0) - m2.vertices.min(axis=0)
     assert np.linalg.norm(ext2) > np.linalg.norm(ext1) * 1.2
+
+
+def test_periodic_manifolds_flush_and_repeat_toggles():
+    from baderkit.critical_points import CriticalPoints
+    from baderkit.plotting.scene import (
+        SupercellBounds,
+        build_atoms_and_bonds,
+        build_critical_points,
+        build_manifold_surface,
+    )
+
+    chg = Grid.from_vasp(TEST_CHGCAR)
+    cp = CriticalPoints(charge_grid=chg, reference_grid=chg, method="weight")
+    inv_lat = np.linalg.inv(chg.matrix)
+
+    # 1. Periodic 2D Morse manifolds reach flush to [0, 1]^3 faces with zero NaNs
+    for kind in ("zero_flux", "minima_walls"):
+        m = build_manifold_surface(cp, manifold=kind)
+        assert m.n_triangles > 0
+        assert np.all(np.isfinite(m.vertices))
+        assert np.all(np.isfinite(m.normals))
+        fc = m.vertices.astype(np.float64) @ inv_lat
+        assert np.all(fc.min(axis=0) <= 0.01)
+        assert np.all(fc.max(axis=0) >= 0.99)
+
+    # 2. Per-object repeat toggles work independently
+    b_unit = SupercellBounds()
+    b_no_rep = SupercellBounds(
+        a_max=2.0,
+        b_max=2.0,
+        c_max=1.0,
+        repeat_atoms=False,
+        repeat_bonds=False,
+        repeat_polyhedra=False,
+        repeat_lattice=False,
+        repeat_isosurface=False,
+        repeat_overlays=False,
+    )
+    b_all_rep = SupercellBounds(a_max=2.0, b_max=2.0, c_max=1.0)
+    g_unit = build_atoms_and_bonds(chg.structure, bounds=b_unit)
+    g_no = build_atoms_and_bonds(chg.structure, bounds=b_no_rep)
+    g_all = build_atoms_and_bonds(chg.structure, bounds=b_all_rep)
+    assert len(g_no["atoms"]) == len(g_unit["atoms"])
+    assert len(g_no["lattice_edges"]) == len(g_unit["lattice_edges"])
+    assert len(g_all["atoms"]) > len(g_unit["atoms"])
+    assert len(g_all["lattice_edges"]) > len(g_unit["lattice_edges"])
+
+    iso = float(np.percentile(chg.total, 80))
+    m_unit = build_isosurface(chg, iso, cap_boundary=True, bounds=b_unit)
+    m_no = build_isosurface(chg, iso, cap_boundary=True, bounds=b_no_rep)
+    assert m_no.n_triangles == m_unit.n_triangles
+
+    cp_unit = build_critical_points(cp, bounds=b_unit)
+    cp_no = build_critical_points(cp, bounds=b_no_rep)
+    cp_all = build_critical_points(cp, bounds=b_all_rep)
+    assert len(cp_no["points"]) == len(cp_unit["points"])
+    assert len(cp_all["points"]) > len(cp_unit["points"])
