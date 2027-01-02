@@ -38,7 +38,7 @@ jobs:
         run: uv build --out-dir dist_check && rm -rf dist_check
 
       - name: Setup Node.js and check frontend build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
