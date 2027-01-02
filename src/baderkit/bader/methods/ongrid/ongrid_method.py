@@ -2,10 +2,7 @@
 
 import logging
 
-import numpy as np
-
 from baderkit.bader.methods.base import MethodBase
-from baderkit.global_numba.basic import get_lowest_uint
 
 from .ongrid_numba import get_steepest_pointers
 

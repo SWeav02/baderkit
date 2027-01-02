@@ -16,65 +16,57 @@ from baderkit.global_numba.basic import wrap_point
 def interp_nearest(i, j, k, data, is_frac=True):
     nx, ny, nz = data.shape
     if is_frac:
-        # convert to voxel coordinates
         i = i * nx
         j = j * ny
         k = k * nz
-
-    # round and wrap
     ix = int(round(i)) % nx
     iy = int(round(j)) % ny
     iz = int(round(k)) % nz
-
     return data[ix, iy, iz]
 
 
 ###############################################################################
 # Linear interpolation
 ###############################################################################
+
+
 @njit(inline="always", cache=True, fastmath=True)
 def interp_linear(i, j, k, data, is_frac=True):
     nx, ny, nz = data.shape
-
     if is_frac:
-        # convert to voxel coordinates
         i = i * nx
         j = j * ny
         k = k * nz
 
-    # get rounded down voxel coords
-    ri = int(i // 1.0)
-    rj = int(j // 1.0)
-    rk = int(k // 1.0)
+    ri_raw = math.floor(i)
+    rj_raw = math.floor(j)
+    rk_raw = math.floor(k)
 
-    # wrap coord
-    ri, rj, rk = wrap_point(ri, rj, rk, nx, ny, nz)
+    # Compute fractional offsets BEFORE wrapping indices (fixes negative coords)
+    di = i - ri_raw
+    dj = j - rj_raw
+    dk = k - rk_raw
 
-    # get offset from rounded voxel coord
-    di = i - ri
-    dj = j - rj
-    dk = k - rk
+    ri, rj, rk = wrap_point(
+        int(ri_raw) % nx, int(rj_raw) % ny, int(rk_raw) % nz, nx, ny, nz
+    )
+    ri1 = ri + 1 if ri + 1 < nx else 0
+    rj1 = rj + 1 if rj + 1 < ny else 0
+    rk1 = rk + 1 if rk + 1 < nz else 0
 
-    # get data in 2x2x2 cube surrounding point
-    v000 = data[ri, rj, rk]
-    v100 = data[(ri + 1) % nx, rj, rk]
-    v010 = data[ri, (rj + 1) % ny, rk]
-    v001 = data[ri, rj, (rk + 1) % nz]
-    v110 = data[(ri + 1) % nx, (rj + 1) % ny, rk]
-    v101 = data[(ri + 1) % nx, rj, (rk + 1) % nz]
-    v011 = data[ri, (rj + 1) % ny, (rk + 1) % nz]
-    v111 = data[(ri + 1) % nx, (rj + 1) % ny, (rk + 1) % nz]
+    om_di = 1.0 - di
+    om_dj = 1.0 - dj
+    om_dk = 1.0 - dk
 
-    # interpolate value from linear approximation
     return (
-        (1 - di) * (1 - dj) * (1 - dk) * v000
-        + di * (1 - dj) * (1 - dk) * v100
-        + (1 - di) * dj * (1 - dk) * v010
-        + (1 - di) * (1 - dj) * dk * v001
-        + di * dj * (1 - dk) * v110
-        + di * (1 - dj) * dk * v101
-        + (1 - di) * dj * dk * v011
-        + di * dj * dk * v111
+        om_di * om_dj * om_dk * data[ri, rj, rk]
+        + di * om_dj * om_dk * data[ri1, rj, rk]
+        + om_di * dj * om_dk * data[ri, rj1, rk]
+        + om_di * om_dj * dk * data[ri, rj, rk1]
+        + di * dj * om_dk * data[ri1, rj1, rk]
+        + di * om_dj * dk * data[ri1, rj, rk1]
+        + om_di * dj * dk * data[ri, rj1, rk1]
+        + di * dj * dk * data[ri1, rj1, rk1]
     )
 
 
@@ -84,65 +76,76 @@ def interp_linear(i, j, k, data, is_frac=True):
 
 
 @njit(cache=True, inline="always", fastmath=True)
-def cubic_bspline_weights(di, dj, dk):
-    weights = np.empty((3, 4), dtype=np.float64)
-    for d_idx, d in enumerate((di, dj, dk)):
-        for i in range(4):
-            x = abs((i - 1) - d)
-            if x < 1.0:
-                w = (4.0 - 6.0 * x * x + 3.0 * x * x * x) / 6.0
-            elif x < 2.0:
-                t = 2.0 - x
-                w = (t * t * t) / 6.0
-            else:
-                w = 0.0
-            weights[d_idx, i] = w
-    return weights
+def _bspline_weights_1d(d):
+    """Exact cubic B-spline weights for fractional offset d in [0, 1)."""
+    inv6 = 1.0 / 6.0
+    omd = 1.0 - d
+    d2 = d * d
+    w0 = omd * omd * omd * inv6
+    w1 = (4.0 - 6.0 * d2 + 3.0 * d2 * d) * inv6
+    w2 = (4.0 - 6.0 * omd * omd + 3.0 * omd * omd * omd) * inv6
+    w3 = d2 * d * inv6
+    return w0, w1, w2, w3
 
 
 @njit(cache=True, fastmath=True)
 def interp_spline(i, j, k, data, is_frac=True):
     nx, ny, nz = data.shape
-
-    # convert fractional to voxel coordinates
     if is_frac:
         i = i * nx
         j = j * ny
         k = k * nz
 
-    # round down to get int value
-    ri = int(math.floor(i))  # floor works with negative too
-    rj = int(math.floor(j))
-    rk = int(math.floor(k))
+    ri_f = math.floor(i)
+    rj_f = math.floor(j)
+    rk_f = math.floor(k)
+    di = i - ri_f
+    dj = j - rj_f
+    dk = k - rk_f
 
-    # get fractional offsets in [0,1)
-    di = i - ri
-    dj = j - rj
-    dk = k - rk
+    ri = int(ri_f)
+    rj = int(rj_f)
+    rk = int(rk_f)
 
-    # calculate weights
-    weights = cubic_bspline_weights(di, dj, dk)
+    wx0, wx1, wx2, wx3 = _bspline_weights_1d(di)
+    wy0, wy1, wy2, wy3 = _bspline_weights_1d(dj)
+    wz0, wz1, wz2, wz3 = _bspline_weights_1d(dk)
 
-    # separable evaluation:
-    # first convolve along x for the 4x4 neighborhood in y,z to produce tmp[4,4]
-    tmp = np.zeros((4, 4), dtype=np.float64)  # tmp[j_index, k_index]
-    for joff in range(4):
-        yj = (rj - 1 + joff) % ny
-        for koff in range(4):
-            zk = (rk - 1 + koff) % nz
-            # convolve along x for this (y,z)
-            s = 0.0
-            for ioff in range(4):
-                xi = (ri - 1 + ioff) % nx
-                s += weights[0, ioff] * data[xi, yj, zk]
-            tmp[joff, koff] = s
+    x0 = (ri - 1) % nx
+    x1 = ri % nx
+    x2 = (ri + 1) % nx
+    x3 = (ri + 2) % nx
+    y0 = (rj - 1) % ny
+    y1 = rj % ny
+    y2 = (rj + 1) % ny
+    y3 = (rj + 2) % ny
+    z0 = (rk - 1) % nz
+    z1 = rk % nz
+    z2 = (rk + 1) % nz
+    z3 = (rk + 2) % nz
 
-    # now convolve tmp by wy along y and wz along z
+    # Outer x, middle y, inner z (C-contiguous cache-friendly, zero heap allocs!)
+    xs = (x0, x1, x2, x3)
+    wxs = (wx0, wx1, wx2, wx3)
+    ys = (y0, y1, y2, y3)
+    wys = (wy0, wy1, wy2, wy3)
+
     val = 0.0
-    for joff in range(4):
-        for koff in range(4):
-            val += weights[1, joff] * weights[2, koff] * tmp[joff, koff]
-
+    for ix in range(4):
+        xi = xs[ix]
+        wx = wxs[ix]
+        sx = 0.0
+        for iy in range(4):
+            yj = ys[iy]
+            wy = wys[iy]
+            sz = (
+                wz0 * data[xi, yj, z0]
+                + wz1 * data[xi, yj, z1]
+                + wz2 * data[xi, yj, z2]
+                + wz3 * data[xi, yj, z3]
+            )
+            sx += wy * sz
+        val += wx * sx
     return val
 
 
@@ -152,40 +155,64 @@ def interp_spline(i, j, k, data, is_frac=True):
 
 
 @njit(cache=True)
-def interpolate_point(
-    point,
-    method,
-    data,
-    is_frac=True,
-):
+def interpolate_point(point, method, data, is_frac=True):
     i, j, k = point
-    if method == "nearest":
-        value = interp_nearest(i, j, k, data, is_frac)
-    elif method == "linear":
-        value = interp_linear(i, j, k, data, is_frac)
-    elif method == "cubic":
-        value = interp_spline(i, j, k, data, is_frac)
+    if method == 0:
+        return interp_nearest(i, j, k, data, is_frac)
+    elif method == 1:
+        return interp_linear(i, j, k, data, is_frac)
+    return interp_spline(i, j, k, data, is_frac)
 
-    return value
+
+@njit(cache=True)
+def _interpolate_points_serial(points, method, data, is_frac):
+    n = len(points)
+    out = np.empty(n, dtype=np.float64)
+    if method == "nearest":
+        for p in range(n):
+            out[p] = interp_nearest(
+                points[p, 0], points[p, 1], points[p, 2], data, is_frac
+            )
+    elif method == "linear":
+        for p in range(n):
+            out[p] = interp_linear(
+                points[p, 0], points[p, 1], points[p, 2], data, is_frac
+            )
+    else:
+        for p in range(n):
+            out[p] = interp_spline(
+                points[p, 0], points[p, 1], points[p, 2], data, is_frac
+            )
+    return out
 
 
 @njit(parallel=True, cache=True)
-def interpolate_points(points, method, data, is_frac=True):
-    out = np.empty(len(points))
+def _interpolate_points_parallel(points, method, data, is_frac):
+    n = len(points)
+    out = np.empty(n, dtype=np.float64)
     if method == "nearest":
-        for point_idx in prange(len(points)):
-            i, j, k = points[point_idx]
-            out[point_idx] = interp_nearest(i, j, k, data, is_frac)
+        for p in prange(n):
+            out[p] = interp_nearest(
+                points[p, 0], points[p, 1], points[p, 2], data, is_frac
+            )
     elif method == "linear":
-        for point_idx in prange(len(points)):
-            i, j, k = points[point_idx]
-            out[point_idx] = interp_linear(i, j, k, data, is_frac)
-    elif method == "cubic":
-        for point_idx in prange(len(points)):
-            i, j, k = points[point_idx]
-            out[point_idx] = interp_spline(i, j, k, data, is_frac)
-
+        for p in prange(n):
+            out[p] = interp_linear(
+                points[p, 0], points[p, 1], points[p, 2], data, is_frac
+            )
+    else:
+        for p in prange(n):
+            out[p] = interp_spline(
+                points[p, 0], points[p, 1], points[p, 2], data, is_frac
+            )
     return out
+
+
+@njit(cache=True)
+def interpolate_points(points, method, data, is_frac=True):
+    if len(points) < 1024:
+        return _interpolate_points_serial(points, method, data, is_frac)
+    return _interpolate_points_parallel(points, method, data, is_frac)
 
 
 @njit(cache=True)
@@ -197,13 +224,26 @@ def linear_slice(
     is_frac=True,
     method="cubic",
 ):
-
-    x_pts = np.linspace(p1[0], p2[0], num=n)
-    y_pts = np.linspace(p1[1], p2[1], num=n)
-    z_pts = np.linspace(p1[2], p2[2], num=n)
-    coords = np.column_stack((x_pts, y_pts, z_pts))
-
-    return interpolate_points(coords, method, data, is_frac)
+    out = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return out
+    x0, y0, z0 = p1[0], p1[1], p1[2]
+    inv = 1.0 / (n - 1) if n > 1 else 0.0
+    dx = (p2[0] - x0) * inv
+    dy = (p2[1] - y0) * inv
+    dz = (p2[2] - z0) * inv
+    if method == "nearest":
+        for p in range(n):
+            out[p] = interp_nearest(
+                x0 + p * dx, y0 + p * dy, z0 + p * dz, data, is_frac
+            )
+    elif method == "linear":
+        for p in range(n):
+            out[p] = interp_linear(x0 + p * dx, y0 + p * dy, z0 + p * dz, data, is_frac)
+    else:
+        for p in range(n):
+            out[p] = interp_spline(x0 + p * dx, y0 + p * dy, z0 + p * dz, data, is_frac)
+    return out
 
 
 ###############################################################################
@@ -211,134 +251,21 @@ def linear_slice(
 ###############################################################################
 
 
-@njit(fastmath=True)
-def spline_grad(i, j, k, data, h=0.25, is_frac=False):
-    """
-    Gradient of spline-interpolated scalar field
-    with respect to grid coordinates (i, j, k).
-    """
-    nx, ny, nz = data.shape
-
-    # convert fractional to voxel coordinates
-    if is_frac:
-        i = i * nx
-        j = j * ny
-        k = k * nz
-
-    i = float(i)
-    j = float(j)
-    k = float(k)
-
-    fxp = interp_spline(i + h, j, k, data, False)
-    fxm = interp_spline(i - h, j, k, data, False)
-
-    fyp = interp_spline(i, j + h, k, data, False)
-    fym = interp_spline(i, j - h, k, data, False)
-
-    fzp = interp_spline(i, j, k + h, data, False)
-    fzm = interp_spline(i, j, k - h, data, False)
-
-    gx = (fxp - fxm) / (2.0 * h)
-    gy = (fyp - fym) / (2.0 * h)
-    gz = (fzp - fzm) / (2.0 * h)
-
-    return gx, gy, gz
-
-
-@njit(fastmath=True)
-def spline_hess(i, j, k, data, h=0.25, is_frac=False):
-    """
-    Hessian of spline-interpolated scalar field
-    with respect to grid coordinates (i, j, k).
-    """
-    nx, ny, nz = data.shape
-    if is_frac:
-        i = i * nx
-        j = j * ny
-        k = k * nz
-
-    i = float(i)
-    j = float(j)
-    k = float(k)
-
-    hh = h * h
-    hh4 = 4.0 * hh
-
-    f0 = interp_spline(i, j, k, data, False)
-    f02 = f0 * 2
-
-    # Second derivatives
-    f_xx = (
-        interp_spline(i + h, j, k, data, False)
-        - f02
-        + interp_spline(i - h, j, k, data, False)
-    ) / hh
-
-    f_yy = (
-        interp_spline(i, j + h, k, data, False)
-        - f02
-        + interp_spline(i, j - h, k, data, False)
-    ) / hh
-
-    f_zz = (
-        interp_spline(i, j, k + h, data, False)
-        - f02
-        + interp_spline(i, j, k - h, data, False)
-    ) / hh
-
-    # Mixed partials
-    f_xy = (
-        interp_spline(i + h, j + h, k, data, False)
-        - interp_spline(i + h, j - h, k, data, False)
-        - interp_spline(i - h, j + h, k, data, False)
-        + interp_spline(i - h, j - h, k, data, False)
-    ) / hh4
-
-    f_xz = (
-        interp_spline(i + h, j, k + h, data, False)
-        - interp_spline(i + h, j, k - h, data, False)
-        - interp_spline(i - h, j, k + h, data, False)
-        + interp_spline(i - h, j, k - h, data, False)
-    ) / hh4
-
-    f_yz = (
-        interp_spline(i, j + h, k + h, data, False)
-        - interp_spline(i, j + h, k - h, data, False)
-        - interp_spline(i, j - h, k + h, data, False)
-        + interp_spline(i, j - h, k - h, data, False)
-    ) / hh4
-
-    H = np.empty((3, 3))
-    H[0, 0] = f_xx
-    H[1, 1] = f_yy
-    H[2, 2] = f_zz
-
-    H[0, 1] = H[1, 0] = f_xy
-    H[0, 2] = H[2, 0] = f_xz
-    H[1, 2] = H[2, 1] = f_yz
-
-    return H
-
-
-@njit(fastmath=True)
+@njit(cache=True, fastmath=True)
 def spline_grad_and_hess(coord, data, h=0.25):
     """
     Compute both gradient and Hessian of a spline-interpolated scalar field
     with respect to grid coordinates (i, j, k), minimizing redundant interpolations.
     """
-    nx, ny, nz = data.shape
-
     i, j, k = coord
 
     h2 = 2.0 * h
     hh = h * h
     hh4 = 4.0 * hh
 
-    # Central point
     f0 = interp_spline(i, j, k, data, False)
-    f02 = f0 * 2
+    f02 = f0 * 2.0
 
-    # Neighbor points for gradient and Hessian
     fxp = interp_spline(i + h, j, k, data, False)
     fxm = interp_spline(i - h, j, k, data, False)
     fyp = interp_spline(i, j + h, k, data, False)
@@ -346,17 +273,14 @@ def spline_grad_and_hess(coord, data, h=0.25):
     fzp = interp_spline(i, j, k + h, data, False)
     fzm = interp_spline(i, j, k - h, data, False)
 
-    # Gradient
     gx = (fxp - fxm) / h2
     gy = (fyp - fym) / h2
     gz = (fzp - fzm) / h2
 
-    # Second derivatives (Hessian diagonal)
     f_xx = (fxp - f02 + fxm) / hh
     f_yy = (fyp - f02 + fym) / hh
     f_zz = (fzp - f02 + fzm) / hh
 
-    # Mixed partials
     f_xy = (
         interp_spline(i + h, j + h, k, data, False)
         - interp_spline(i + h, j - h, k, data, False)
@@ -378,7 +302,12 @@ def spline_grad_and_hess(coord, data, h=0.25):
         + interp_spline(i, j - h, k - h, data, False)
     ) / hh4
 
-    H = np.empty((3, 3))
+    grad = np.empty(3, dtype=np.float64)
+    grad[0] = gx
+    grad[1] = gy
+    grad[2] = gz
+
+    H = np.empty((3, 3), dtype=np.float64)
     H[0, 0] = f_xx
     H[1, 1] = f_yy
     H[2, 2] = f_zz
@@ -386,34 +315,4 @@ def spline_grad_and_hess(coord, data, h=0.25):
     H[0, 2] = H[2, 0] = f_xz
     H[1, 2] = H[2, 1] = f_yz
 
-    return np.array((gx, gy, gz), dtype=np.float64), H
-
-
-@njit(fastmath=True)
-def spline_grad_cart(i, j, k, data, dir2car, h=0.25, is_frac=False):
-    nx, ny, nz = data.shape
-
-    # get gradient in voxel coords
-    gi, gj, gk = spline_grad(i, j, k, data, h, is_frac)
-
-    # convert to fractional-coordinate gradient
-    gi *= nx
-    gj *= ny
-    gk *= nz
-
-    # convert to Cartesian gradient
-    gx = dir2car[0, 0] * gi + dir2car[0, 1] * gj + dir2car[0, 2] * gk
-    gy = dir2car[1, 0] * gi + dir2car[1, 1] * gj + dir2car[1, 2] * gk
-    gz = dir2car[2, 0] * gi + dir2car[2, 1] * gj + dir2car[2, 2] * gk
-
-    return gx, gy, gz
-
-
-@njit(fastmath=True)
-def spline_hess_cart(i, j, k, data, dir2car, h=0.25, is_frac=False):
-
-    # get hessian in grid coords
-    H = spline_hess(i, j, k, data, h, is_frac)
-
-    # convert to cartesian and return
-    return dir2car @ H @ dir2car.T
+    return grad, H

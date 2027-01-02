@@ -1,1 +1,1 @@
-::: src.baderkit.plotting.BadelfPlotter
+::: src.baderkit.plotting.elf_analysis.badelf.BadelfPlotter

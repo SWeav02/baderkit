@@ -6,7 +6,6 @@ from numpy.typing import NDArray
 
 from baderkit.global_numba.basic import (
     coords_to_flat,
-    flat_to_coords,
     wrap_point,
     wrap_point_w_shift,
 )
@@ -14,42 +13,37 @@ from baderkit.global_numba.basins import get_best_neighbor_with_shift
 from baderkit.global_numba.transforms import IMAGE_TO_INT
 
 
-@njit(cache=True)
+@njit(cache=True, inline="always")
 def get_gradient(
     data: NDArray[np.float64],
-    voxel_coord: NDArray[np.int64],
+    i: int,
+    j: int,
+    k: int,
     dir2lat: NDArray[np.float64],
     use_minima: bool = False,
-) -> tuple[NDArray[np.int64], NDArray[np.int64], np.bool_]:
-    """
-    Peforms a neargrid step from the provided voxel coordinate.
-
-    Parameters
-    ----------
-    data : NDArray[np.float64]
-        A 3D grid of values for each point.
-    voxel_coord : NDArray[np.int64]
-        The point to make the step from.
-    car2lat : NDArray[np.float64]
-        A matrix that converts a coordinate in cartesian space to fractional
-        space.
-
-    Returns
-    -------
-    charge_grad_frac : NDArray[np.float64]
-        The gradient in direct space at this voxel coord
-
-    """
+):
     nx, ny, nz = data.shape
-    i, j, k = voxel_coord
-    # calculate the gradient at this point in voxel coords
     charge000 = data[i, j, k]
-    charge001 = data[i, j, (k + 1) % nz]
-    charge010 = data[i, (j + 1) % ny, k]
-    charge100 = data[(i + 1) % nx, j, k]
-    charge00_1 = data[i, j, (k - 1) % nz]
-    charge0_10 = data[i, (j - 1) % ny, k]
-    charge_100 = data[(i - 1) % nx, j, k]
+    if 1 <= i < nx - 1 and 1 <= j < ny - 1 and 1 <= k < nz - 1:
+        charge001 = data[i, j, k + 1]
+        charge00_1 = data[i, j, k - 1]
+        charge010 = data[i, j + 1, k]
+        charge0_10 = data[i, j - 1, k]
+        charge100 = data[i + 1, j, k]
+        charge_100 = data[i - 1, j, k]
+    else:
+        im1 = i - 1 if i > 0 else nx - 1
+        ip1 = i + 1 if i + 1 < nx else 0
+        jm1 = j - 1 if j > 0 else ny - 1
+        jp1 = j + 1 if j + 1 < ny else 0
+        km1 = k - 1 if k > 0 else nz - 1
+        kp1 = k + 1 if k + 1 < nz else 0
+        charge001 = data[i, j, kp1]
+        charge00_1 = data[i, j, km1]
+        charge010 = data[i, jp1, k]
+        charge0_10 = data[i, jm1, k]
+        charge100 = data[ip1, j, k]
+        charge_100 = data[im1, j, k]
 
     gi = (charge100 - charge_100) / 2.0
     gj = (charge010 - charge0_10) / 2.0
@@ -100,36 +94,21 @@ def get_gradient_overdetermined(
     # Number of neighbor displacements/transforms
     num_transforms = len(vox_transforms)
 
-    # Array to hold finite‐difference estimates along each transform direction
-    diffs = np.zeros(num_transforms)
-    # Loop over each neighbor transform
+    # Accumulate directly into 3 scalars (zero heap allocation)
+    ti = 0.0
+    tj = 0.0
+    tk = 0.0
     for trans_idx in range(num_transforms):
-        # Displacement vector in voxel (grid) coordinates
         x, y, z = vox_transforms[trans_idx]
-        # Compute “upper” neighbor index, wrapped by periodic boundaries
         ui, uj, uk = wrap_point(i + x, j + y, k + z, nx, ny, nz)
-        # Compute “lower” neighbor index (opposite direction), also wrapped
         li, lj, lk = wrap_point(i - x, j - y, k - z, nx, ny, nz)
-        # Values at the neighboring points
         upper_value = data[ui, uj, uk]
         lower_value = data[li, lj, lk]
-
-        # If both neighbors are below or equal to the center, zero out this direction
-        # (prevents spurious negative slopes if data dips on both sides)
-        if lower_value <= point_value and upper_value <= point_value:
-            diffs[trans_idx] = 0.0
-        else:
-            # Standard central‐difference estimate: (f(i+Δ) – f(i–Δ)) / (2Δ)
-            diffs[trans_idx] = (upper_value - lower_value) / (
-                2.0 * transform_dists[trans_idx]
-            )
-
-    # Solve the overdetermined system to get the Cartesian gradient:
-    #   norm_cart_transforms.T @ cart_grad ≈ diffs
-    # Use the pseudoinverse to handle more directions than dimensions
-    # inv_norm_cart_trans = np.linalg.pinv(norm_cart_transforms) where
-    # norm_cart_transforms is an N, 3 shaped array pointing to 13 unique neighbors
-    ti, tj, tk = inv_norm_cart_trans @ diffs
+        if lower_value > point_value or upper_value > point_value:
+            diff = (upper_value - lower_value) / (2.0 * transform_dists[trans_idx])
+            ti += inv_norm_cart_trans[0, trans_idx] * diff
+            tj += inv_norm_cart_trans[1, trans_idx] * diff
+            tk += inv_norm_cart_trans[2, trans_idx] * diff
     # Convert Cartesian gradient to fractional (lattice) coordinates
     ti_new = car2lat[0, 0] * ti + car2lat[0, 1] * tj + car2lat[0, 2] * tk
     tj_new = car2lat[1, 0] * ti + car2lat[1, 1] * tj + car2lat[1, 2] * tk
@@ -201,81 +180,67 @@ def get_gradient_pointers_simple(
     # Create a new array for storing gradients
     # NOTE: I would even do a float16 here but numba doesn't support it. I doubt
     # we need the accuracy.
-    gradients = np.zeros((nx, ny, nz, 3), dtype=np.float32)
-    if use_minima:
-        mult = -1
-    else:
-        mult = 1
-    # loop over each grid point in parallel
-    for flat_idx in prange(len(labels)):
-        i, j, k = flat_to_coords(flat_idx, ny_nz, nz)
-        # check if this point is part of the vacuum. If it is, we can
-        # ignore this point.
-        if vacuum_mask[i, j, k]:
-            continue
-        # check if this point is a maximum. If so, we should already have
-        # given this point an assignment previously
-        if extrema_mask[i, j, k]:
-            continue
-        # get gradient
-        gi, gj, gk = get_gradient(
-            data=data,
-            voxel_coord=(i, j, k),
-            dir2lat=dir2lat,
-            use_minima=use_minima,
-        )
-        # get the largest gradient direction
-        max_grad = 0.0
-        for x in (gi, gj, gk):
-            ax = abs(x)
-            if ax > max_grad:
-                max_grad = ax
-        if max_grad < 1e-30:
-            # we have no gradient
-            # Check if this is a maximum and if not step ongrid
-            (si, sj, sk), (ni, nj, nk), shift = get_best_neighbor_with_shift(
-                data=data,
-                i=i,
-                j=j,
-                k=k,
-                neighbor_transforms=neighbor_transforms,
-                neighbor_dists=neighbor_dists,
-                use_minima=use_minima,
-            )
-            # set gradient and point. Note gradient is exactly ongrid in
-            # this instance
-            gradients[i, j, k] = (si, sj, sk)
-            labels[flat_idx] = coords_to_flat(ni, nj, nk, ny_nz, nz)
-            images[flat_idx] = shift
-
-            continue
-        # Normalize gradient
-        gi /= max_grad
-        gj /= max_grad
-        gk /= max_grad
-        # get pointer
-        pi, pj, pk = round(gi), round(gj), round(gk)
-        # get neighbor and wrap
-        ni, nj, nk, si, sj, sk = wrap_point_w_shift(i + pi, j + pj, k + pk, nx, ny, nz)
-        shift = np.array((si, sj, sk), dtype=np.int8)
-        # Ensure neighbor is higher than the current point, or backup to
-        # ongrid.
-
-        if mult * data[i, j, k] >= mult * data[ni, nj, nk]:
-            (gi, gj, gk), (ni, nj, nk), shift = get_best_neighbor_with_shift(
-                data=data,
-                i=i,
-                j=j,
-                k=k,
-                neighbor_transforms=neighbor_transforms,
-                neighbor_dists=neighbor_dists,
-                use_minima=use_minima,
-            )
-
-        # save neighbor, dr, and pointer
-        gradients[i, j, k] = (gi, gj, gk)
-        labels[flat_idx] = coords_to_flat(ni, nj, nk, ny_nz, nz)
-        images[flat_idx] = shift
+    gradients = np.empty((nx, ny, nz, 3), dtype=np.float32)
+    mult = -1 if use_minima else 1
+    for i in prange(nx):
+        i_off = i * ny_nz
+        for j in range(ny):
+            ij_off = i_off + j * nz
+            for k in range(nz):
+                if vacuum_mask[i, j, k] or extrema_mask[i, j, k]:
+                    continue
+                gi, gj, gk = get_gradient(
+                    data=data,
+                    i=i,
+                    j=j,
+                    k=k,
+                    dir2lat=dir2lat,
+                    use_minima=use_minima,
+                )
+                max_grad = max(abs(gi), abs(gj), abs(gk))
+                flat_idx = ij_off + k
+                if max_grad < 1e-30:
+                    si, sj, sk, ni, nj, nk, wi, wj, wk = get_best_neighbor_with_shift(
+                        data=data,
+                        i=i,
+                        j=j,
+                        k=k,
+                        neighbor_transforms=neighbor_transforms,
+                        neighbor_dists=neighbor_dists,
+                        use_minima=use_minima,
+                    )
+                    gradients[i, j, k, 0] = si
+                    gradients[i, j, k, 1] = sj
+                    gradients[i, j, k, 2] = sk
+                    labels[flat_idx] = coords_to_flat(ni, nj, nk, ny_nz, nz)
+                    images[flat_idx, 0] = wi
+                    images[flat_idx, 1] = wj
+                    images[flat_idx, 2] = wk
+                    continue
+                gi /= max_grad
+                gj /= max_grad
+                gk /= max_grad
+                pi, pj, pk = round(gi), round(gj), round(gk)
+                ni, nj, nk, wi, wj, wk = wrap_point_w_shift(
+                    i + pi, j + pj, k + pk, nx, ny, nz
+                )
+                if mult * data[i, j, k] >= mult * data[ni, nj, nk]:
+                    gi, gj, gk, ni, nj, nk, wi, wj, wk = get_best_neighbor_with_shift(
+                        data=data,
+                        i=i,
+                        j=j,
+                        k=k,
+                        neighbor_transforms=neighbor_transforms,
+                        neighbor_dists=neighbor_dists,
+                        use_minima=use_minima,
+                    )
+                gradients[i, j, k, 0] = gi
+                gradients[i, j, k, 1] = gj
+                gradients[i, j, k, 2] = gk
+                labels[flat_idx] = coords_to_flat(ni, nj, nk, ny_nz, nz)
+                images[flat_idx, 0] = wi
+                images[flat_idx, 1] = wj
+                images[flat_idx, 2] = wk
 
     return labels, images, gradients
 
@@ -342,24 +307,19 @@ def get_gradient_pointers_overdetermined(
     # Create a new array for storing gradients
     # NOTE: I would even do a float16 here but numba doesn't support it. I doubt
     # we need the accuracy.
-    gradients = np.zeros((nx, ny, nz, 3), dtype=np.float32)
+    gradients = np.empty((nx, ny, nz, 3), dtype=np.float32)
 
-    # get half the transforms for overdetermined gradient
     half_trans = neighbor_transforms[:13]
     half_dists = neighbor_dists[:13]
-    # loop over each grid point in parallel
+    mult = -1 if use_minima else 1
     for i in prange(nx):
+        i_off = i * ny_nz
         for j in range(ny):
+            ij_off = i_off + j * nz
             for k in range(nz):
-                # get the flat index of this point
-                flat_idx = coords_to_flat(i, j, k, ny_nz, nz)
-                # check if this point is part of the vacuum. If it is, we can
-                # ignore this point.
-                if vacuum_mask[i, j, k]:
+                if vacuum_mask[i, j, k] or extrema_mask[i, j, k]:
                     continue
-                if extrema_mask[i, j, k]:
-                    continue
-                # get gradient
+                flat_idx = ij_off + k
                 gi, gj, gk = get_gradient_overdetermined(
                     data,
                     i,
@@ -371,15 +331,9 @@ def get_gradient_pointers_overdetermined(
                     inv_norm_cart_trans=inv_norm_cart_trans,
                     use_minima=use_minima,
                 )
-                max_grad = 0.0
-                for x in (gi, gj, gk):
-                    ax = abs(x)
-                    if ax > max_grad:
-                        max_grad = ax
+                max_grad = max(abs(gi), abs(gj), abs(gk))
                 if max_grad < 1e-30:
-                    # we have no gradient so we reset the total delta r
-                    # Check if this is a maximum and if not step ongrid
-                    (si, sj, sk), (ni, nj, nk), shift = get_best_neighbor_with_shift(
+                    si, sj, sk, ni, nj, nk, wi, wj, wk = get_best_neighbor_with_shift(
                         data=data,
                         i=i,
                         j=j,
@@ -388,31 +342,23 @@ def get_gradient_pointers_overdetermined(
                         neighbor_dists=neighbor_dists,
                         use_minima=use_minima,
                     )
-                    # set gradient and point. Note gradient is exactly ongrid in
-                    # this instance
-                    gradients[i, j, k] = (si, sj, sk)
+                    gradients[i, j, k, 0] = si
+                    gradients[i, j, k, 1] = sj
+                    gradients[i, j, k, 2] = sk
                     labels[flat_idx] = coords_to_flat(ni, nj, nk, ny_nz, nz)
-                    images[flat_idx] = shift
+                    images[flat_idx, 0] = wi
+                    images[flat_idx, 1] = wj
+                    images[flat_idx, 2] = wk
                     continue
-                # Normalize
                 gi /= max_grad
                 gj /= max_grad
                 gk /= max_grad
-                # get pointer
                 pi, pj, pk = round(gi), round(gj), round(gk)
-                # get neighbor and wrap
-                ni, nj, nk, si, sj, sk = wrap_point_w_shift(
+                ni, nj, nk, wi, wj, wk = wrap_point_w_shift(
                     i + pi, j + pj, k + pk, nx, ny, nz
                 )
-                shift = np.array((si, sj, sk), dtype=np.int8)
-                # Ensure neighbor is higher than the current point, or backup to
-                # ongrid.
-                if use_minima:
-                    mult = -1
-                else:
-                    mult = 1
                 if mult * data[i, j, k] >= mult * data[ni, nj, nk]:
-                    _, (ni, nj, nk), shift = get_best_neighbor_with_shift(
+                    _, _, _, ni, nj, nk, wi, wj, wk = get_best_neighbor_with_shift(
                         data=data,
                         i=i,
                         j=j,
@@ -421,12 +367,48 @@ def get_gradient_pointers_overdetermined(
                         neighbor_dists=neighbor_dists,
                         use_minima=use_minima,
                     )
-                # save neighbor, dr, and pointer
-                gradients[i, j, k] = (gi, gj, gk)
+                gradients[i, j, k, 0] = gi
+                gradients[i, j, k, 1] = gj
+                gradients[i, j, k, 2] = gk
                 labels[flat_idx] = coords_to_flat(ni, nj, nk, ny_nz, nz)
-                images[flat_idx] = shift
+                images[flat_idx, 0] = wi
+                images[flat_idx, 1] = wj
+                images[flat_idx, 2] = wk
 
     return labels, images, gradients
+
+
+@njit(parallel=True, cache=True)
+def _collect_true_coords(mask):
+    nx, ny, nz = mask.shape
+    row_counts = np.zeros(nx, dtype=np.int64)
+    for i in prange(nx):
+        c = 0
+        for j in range(ny):
+            for k in range(nz):
+                if mask[i, j, k]:
+                    c += 1
+        row_counts[i] = c
+    offsets = np.empty(nx, dtype=np.int64)
+    total = 0
+    for i in range(nx):
+        offsets[i] = total
+        total += row_counts[i]
+    coords = np.empty((total, 3), dtype=np.int32)
+    if total == 0:
+        return coords
+    for i in prange(nx):
+        if row_counts[i] == 0:
+            continue
+        pos = offsets[i]
+        for j in range(ny):
+            for k in range(nz):
+                if mask[i, j, k]:
+                    coords[pos, 0] = i
+                    coords[pos, 1] = j
+                    coords[pos, 2] = k
+                    pos += 1
+    return coords
 
 
 @njit(parallel=True, cache=True)
@@ -441,146 +423,111 @@ def refine_fast_neargrid(
     neighbor_dists: NDArray[np.float64],
     vacuum_label: int,
     use_minima: bool = False,
-) -> NDArray[np.int64]:
-    """
-    Refines the provided voxels by running the neargrid method until a maximum
-    is found for each.
-
-    Parameters
-    ----------
-    data : NDArray[np.float64]
-        A 3D grid of values for each point.
-    labels : NDArray[np.int64]
-        A 3D grid of labels representing current voxel assignments.
-    images : NDArray[np.int64]
-        A Nx3 array of images tracking cycles around periodic edges
-    refinement_mask : NDArray[np.bool_]
-        A 3D mask that is true at the voxel indices to be refined.
-    extrema_mask : NDArray[np.bool_]
-        A 3D mask that is true at extrema.
-    gradients : NDArray[np.float16]
-        A 4D array where gradients[i,j,k] returns the gradient at point (i,j,k)
-    neighbor_transforms : NDArray[np.int64]
-        The transformations from each voxel to its neighbors.
-    neighbor_dists : NDArray[np.float64]
-        The distance to each neighboring voxel.
-    use_minima : bool, optional
-        Whether or not to use the negative of the gradient to move towards
-        minima
-
-    Returns
-    -------
-    labels : NDArray[np.int64]
-        The updated assignment for each point on the grid.
-
-    """
-    # get shape
+):
     nx, ny, nz = data.shape
     ny_nz = ny * nz
-    # refine iteratively until no assignments change
     reassignments = 1
     while reassignments > 0:
-        # get refinement indices
-        refinement_indices = np.argwhere(refinement_mask)
-        if len(refinement_indices) == 0:
-            # there's nothing to refine so we break
+        refinement_indices = _collect_true_coords(refinement_mask)
+        n_ref = refinement_indices.shape[0]
+        if n_ref == 0:
             break
-        print(f"Refining {len(refinement_indices)} points")
-        # now we reassign any voxel in our refinement mask
-        # NOTE: this reassignment count may not be perfectly accurate if any race
-        # conditions occur due to the parallelization
         reassignments = 0
         failed = False
-        for vox_idx in prange(len(refinement_indices)):
-            i, j, k = refinement_indices[vox_idx]
+        for vox_idx in prange(n_ref):
+            i = refinement_indices[vox_idx, 0]
+            j = refinement_indices[vox_idx, 1]
+            k = refinement_indices[vox_idx, 2]
+            labels[i, j, k] = -abs(labels[i, j, k])
+        for vox_idx in prange(n_ref):
+            i = refinement_indices[vox_idx, 0]
+            j = refinement_indices[vox_idx, 1]
+            k = refinement_indices[vox_idx, 2]
             flat_idx = coords_to_flat(i, j, k, ny_nz, nz)
-            # get our initial label for comparison. We need to take absolute value
-            # because refined labels are marked as negative
             label = abs(labels[i, j, k])
-            # get initial image
-            mi, mj, mk = images[flat_idx]
+            mi = images[flat_idx, 0]
+            mj = images[flat_idx, 1]
+            mk = images[flat_idx, 2]
             image = IMAGE_TO_INT[mi, mj, mk]
-            # initialize shift tracking for wrapping around periodic boundaries
-            wi, wj, wk = (0, 0, 0)
-            # create delta r
-            tdi, tdj, tdk = (0.0, 0.0, 0.0)
-            # set the initial coord
-            ii, jj, kk = (i, j, k)
-            # create a list to store the path
-            path = []
-            # start climbing
+            wi = wj = wk = 0
+            tdi = tdj = tdk = 0.0
+            ii, jj, kk = i, j, k
+            # Fixed-capacity stack buffer avoids dynamic list allocation for typical paths
+            path_cap = 64
+            path_buf = np.empty(path_cap, dtype=np.int64)
+            path_len = 0
             n = 0
             max_loops = 10000
             while n < max_loops:
                 n += 1
-                # check if we've hit an extrema (or a vacuum in minima mode)
                 if extrema_mask[ii, jj, kk] or labels[ii, jj, kk] == vacuum_label:
-                    # remove the point from the refinement list
                     refinement_mask[i, j, k] = False
-                    # We've hit a maximum. Get its label and image
                     current_label = abs(labels[ii, jj, kk])
                     current_idx = coords_to_flat(ii, jj, kk, ny_nz, nz)
-                    maxima_image = images[current_idx]
-                    # update the image for this point
-                    wi += maxima_image[0]
-                    wj += maxima_image[1]
-                    wk += maxima_image[2]
+                    wi += images[current_idx, 0]
+                    wj += images[current_idx, 1]
+                    wk += images[current_idx, 2]
                     current_image = IMAGE_TO_INT[wi, wj, wk]
-                    # Check if this is a reassignment
                     if label != current_label or image != current_image:
                         reassignments += 1
-                        # add neighbors to our refinement mask for the next iteration
-                        for si, sj, sk in neighbor_transforms:
-                            # get new neighbor and wrap
-                            ni, nj, nk = wrap_point(i + si, j + sj, k + sk, nx, ny, nz)
-                            # If we haven't already checked this point, add it.
-                            # The vacuum and previously checked values are less than
-                            # or equal to 0
+                        for t in range(neighbor_transforms.shape[0]):
+                            ni, nj, nk = wrap_point(
+                                i + neighbor_transforms[t, 0],
+                                j + neighbor_transforms[t, 1],
+                                k + neighbor_transforms[t, 2],
+                                nx,
+                                ny,
+                                nz,
+                            )
                             if labels[ni, nj, nk] > 0:
                                 refinement_mask[ni, nj, nk] = True
-                                # note we don't want to reassign this again in the
-                                # future
-                                labels[ni, nj, nk] = -abs(labels[ni, nj, nk])
-                    # relabel just this voxel then stop the loop
                     labels[i, j, k] = -current_label
-                    images[flat_idx] = (wi, wj, wk)
-
+                    images[flat_idx, 0] = wi
+                    images[flat_idx, 1] = wj
+                    images[flat_idx, 2] = wk
                     break
 
-                # Otherwise, we have not reached a maximum and want to continue
-                # climbing
-                # add this point to our path
                 current_index = coords_to_flat(ii, jj, kk, ny_nz, nz)
-                path.append(current_index)
-                # make a neargrid step
-                # 1. get gradient
-                gi, gj, gk = gradients[ii, jj, kk]
-                # 2. Round to obtain a pointer to the neighbor most along this gradient
+                if path_len == path_cap:
+                    new_cap = path_cap * 2
+                    new_buf = np.empty(new_cap, dtype=np.int64)
+                    for p_idx in range(path_len):
+                        new_buf[p_idx] = path_buf[p_idx]
+                    path_buf = new_buf
+                    path_cap = new_cap
+                path_buf[path_len] = current_index
+                path_len += 1
+
+                gi = gradients[ii, jj, kk, 0]
+                gj = gradients[ii, jj, kk, 1]
+                gk = gradients[ii, jj, kk, 2]
                 pi = round(gi)
                 pj = round(gj)
                 pk = round(gk)
-                # get neighbor. Don't wrap yet since we'll do that later anyways
                 ni = ii + pi
                 nj = jj + pj
                 nk = kk + pk
-                # 3. Add difference to the total dr
                 tdi += gi - pi
                 tdj += gj - pj
                 tdk += gk - pk
-                # 4. update new coord and total delta r
-                ni += round(tdi)
-                nj += round(tdj)
-                nk += round(tdk)
-                tdi -= round(tdi)
-                tdj -= round(tdj)
-                tdk -= round(tdk)
-                # 5. wrap coord
+                ri = round(tdi)
+                rj = round(tdj)
+                rk = round(tdk)
+                ni += ri
+                nj += rj
+                nk += rk
+                tdi -= ri
+                tdj -= rj
+                tdk -= rk
                 ni, nj, nk, si, sj, sk = wrap_point_w_shift(ni, nj, nk, nx, ny, nz)
-                # 6. Get flat index
                 new_idx = coords_to_flat(ni, nj, nk, ny_nz, nz)
-                # check if we've hit a point in the path or a vacuum point
-                if new_idx in path or abs(labels[ni, nj, nk]) == vacuum_label:
-                    _, (ni, nj, nk), shift = get_best_neighbor_with_shift(
+                in_path = False
+                for p_idx in range(path_len):
+                    if path_buf[p_idx] == new_idx:
+                        in_path = True
+                        break
+                if in_path or labels[ni, nj, nk] == vacuum_label:
+                    _, _, _, ni, nj, nk, si, sj, sk = get_best_neighbor_with_shift(
                         data=data,
                         i=ii,
                         j=jj,
@@ -589,19 +536,14 @@ def refine_fast_neargrid(
                         neighbor_dists=neighbor_dists,
                         use_minima=use_minima,
                     )
-                    si, sj, sk = shift
-                    # reset delta r because we used an ongrid step
-                    tdi, tdj, tdk = (0.0, 0.0, 0.0)
+                    tdi = tdj = tdk = 0.0
 
-                # update the current coord
                 ii, jj, kk = ni, nj, nk
-                # add any wrapping to our total
                 wi += si
                 wj += sj
                 wk += sk
             if n == max_loops:
                 failed = True
         assert not failed
-        print(f"{reassignments} values changed")
 
     return labels, images

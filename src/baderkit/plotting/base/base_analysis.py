@@ -35,7 +35,8 @@ class BaseAnalysis(GridPlotter, ABC):
 
         self._grid_name = grid_name
 
-        # set base analysis class
+        # set base analysis class (both generic and concrete name)
+        self._analysis = base_analysis
         setattr(self, base_analysis.__class__.__name__.lower(), base_analysis)
 
         # pad label grids
@@ -78,7 +79,7 @@ class BaseAnalysis(GridPlotter, ABC):
         ]
         # set visible basins
         self._grid_name = grid_name
-        self.grid = getattr(self.bader, grid_name)
+        self.grid = getattr(self._analysis, grid_name)
         # update plotter
         self._update_plotter_mask()
 

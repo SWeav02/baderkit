@@ -6,3 +6,5 @@ build
 ~/sync_files.py
 .vscode
 uv.lock
+.flatpak-builder
+desktop/src-tauri/target

@@ -11,8 +11,6 @@ from pymatgen.core import Structure as PymatgenStructure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from pymatgen.util.typing import CompositionLike
 
-from baderkit.global_numba.largest_dist import largest_empty_sphere
-
 # This allows for Self typing and is compatible with python versions before 3.11
 Self = TypeVar("Self", bound="Structure")
 
@@ -28,20 +26,34 @@ class Structure(PymatgenStructure):
         lattice: Lattice,
         species: list[Species],
         frac_coords: list[NDArray],
-        symmetry_kwargs: dict = {},
+        coords_are_cartesian: bool = False,
+        symmetry_kwargs: dict | None = None,
         **kwargs,
     ):
-        # clean frac coords
-        for coord in frac_coords:
-            coord %= 1.0
-        super().__init__(lattice, species, frac_coords, **kwargs)
+        # Wrap fractional coordinates into [0, 1) without mutating caller input;
+        # never apply modulo to Cartesian coordinates (e.g. Niggli/primitive reductions).
+        if coords_are_cartesian:
+            clean_coords = [
+                np.asarray(coord, dtype=np.float64) for coord in frac_coords
+            ]
+        else:
+            clean_coords = [
+                np.asarray(coord, dtype=np.float64) % 1.0 for coord in frac_coords
+            ]
+        super().__init__(
+            lattice,
+            species,
+            clean_coords,
+            coords_are_cartesian=coords_are_cartesian,
+            **kwargs,
+        )
         # add labels to sites. This is to add backwards compatability to the
         # relabel_sites method that doesn't exist in earlier versions of pymatgen
         for site in self:
             site.properties["label"] = site.specie.symbol
 
         # cache for symmetry data
-        self._symmetry_kwargs = symmetry_kwargs
+        self._symmetry_kwargs = {} if symmetry_kwargs is None else dict(symmetry_kwargs)
         self._symmetry_data = None
         self._last_symmetry_save = None
         self._spacegroup_analyzer = None
@@ -298,7 +310,7 @@ class Structure(PymatgenStructure):
             return None
         elif frac_coords.ndim == 1:
             return frac_coords
-        elif frac_coords.ndim == 2 and frac_coords.shape[2] == 3:
+        elif frac_coords.ndim == 2 and frac_coords.shape[1] == 3:
             return merge_frac_coords(frac_coords)
         else:
             raise Exception("Frac coords must have Nx3 shape")
@@ -319,6 +331,8 @@ class Structure(PymatgenStructure):
             with symmetry.
 
         """
+
+        from baderkit.global_numba.largest_dist import largest_empty_sphere
 
         dist, point = largest_empty_sphere(self.lattice.matrix, self.frac_coords)
         return dist, point

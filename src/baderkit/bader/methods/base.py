@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 
-import itertools
 import logging
 import time
 from typing import TypeVar
@@ -10,23 +9,15 @@ from numpy.typing import NDArray
 
 from baderkit.global_numba.basic import get_lowest_uint
 from baderkit.global_numba.basins import (
+    collect_unique_roots,
+    condense_images_numba,
     get_basin_charges_and_volumes,
     get_extrema,
-    get_thin_basin_edges,
+    pointer_jump_step,
+    remap_roots,
     update_labels_and_images,
 )
-from baderkit.global_numba.critical_points import (
-    find_potential_saddle_points,
-    get_saddle_connections,
-    get_saddles_from_basins,
-    get_single_point_saddles,
-    refine_critical_points,
-    remove_adjacent_saddles,
-)
-from baderkit.global_numba.persistence import (
-    init_by_approx_persistence,
-    remove_low_persistence_saddles,
-)
+from baderkit.global_numba.persistence import init_by_approx_persistence
 from baderkit.global_numba.transforms import ALL_NEIGHBOR_TRANSFORMS
 from baderkit.toolkit import Grid
 
@@ -200,10 +191,6 @@ class MethodBase:
         # update labels/images
         self._build_final_extrema(extrema_roots, root_transforms)
 
-        # update saddles
-        self._update_saddles()
-
-        saddle_type = 1 if self.use_minima else 2
         t1 = time.time()
         logging.info("Cleaning complete")
         logging.info(f"Time: {round(t1-t0,2)}")
@@ -216,9 +203,6 @@ class MethodBase:
             "ongrid_extrema_groups": self.extrema_groups,
             "extrema_vox": self.extrema_vox,
             "extrema_frac": self.extrema_frac,
-            f"saddle{saddle_type}_vox": self.saddle_vox,
-            f"saddle{saddle_type}_frac": self.saddle_frac,
-            f"saddle{saddle_type}_connections": self.saddle_connections,
         }
         return results
 
@@ -439,7 +423,7 @@ class MethodBase:
     @property
     def car2lat(self) -> NDArray[float]:
         if self._car2lat is None:
-            grid = self.reference_grid.copy()
+            grid = self.reference_grid
             matrix = grid.matrix
             # convert to lattice vectors as columns
             dir2car = matrix.T
@@ -498,142 +482,41 @@ class MethodBase:
     def get_roots(self, pointers: NDArray[int], images: NDArray[int]) -> NDArray[int]:
         """
         Finds the roots of a 1D array of pointers where each index points to its
-        parent and sums images across periodic boundaries
-
-        Parameters
-        ----------
-        pointers : NDArray[int]
-            A 1D array where each entry points to that entries parent.
-        images : NDArray[int]
-            A Nx3 array where each entry indicates a shift across a periodic
-            boundary
-        Returns
-        -------
-        pointers : NDArray[int]
-            A 1D array where each entry points to that entries root parent.
-
+        parent and sums images across periodic boundaries.
         """
-        # temporarily set all vacuum points to point to the first vacuum
-        # index. This way, when looking for minima, points assigned to the
-        # vacuum will be updated properly
         max_val = np.iinfo(pointers.dtype).max
-        vacuum_mask = pointers == max_val
-        vacuum_points = np.where(vacuum_mask)[0]
-        if len(vacuum_points) > 0:
-            vacuum_point = np.where(vacuum_mask)[0][0]
-            pointers[vacuum_mask] = vacuum_point
-        n = 0
-        while n < 100:
-            n += 1
-            # create a copy to avoid modifying in-place before comparison
-            new_parents = pointers.copy()
+        vacuum_points = np.flatnonzero(pointers == max_val)
+        has_vacuum = vacuum_points.size > 0
+        vacuum_point = -1
+        if has_vacuum:
+            vacuum_point = int(vacuum_points[0])
+            pointers[vacuum_points] = vacuum_point
 
-            images += images[pointers]
-            # for non-vacuum entries, reassign each index to the value at the
-            # index it is pointing to
-            new_parents = pointers[pointers]
-
-            # check if we have the same value as before
-            if np.all(new_parents == pointers):
+        next_pointers = np.empty_like(pointers)
+        next_images = np.empty_like(images)
+        for _ in range(100):
+            changed = pointer_jump_step(pointers, next_pointers, images, next_images)
+            pointers, next_pointers = next_pointers, pointers
+            images, next_images = next_images, images
+            if not changed:
                 break
 
-            pointers = new_parents
+        if has_vacuum:
+            pointers[pointers == vacuum_point] = max_val
 
-        # relabel our vacuum back to the max
-        if len(vacuum_points) > 0:
-            vacuum_mask = pointers == vacuum_point
-            pointers[vacuum_mask] = max_val
-
-        # We now have our roots. Relabel so that they go from 0 to the length of our
-        # roots with the highest value being the vacuum
-        unique_roots = np.unique(pointers)
+        # Collect unique roots in O(N) without sorting or allocating arange(N)
+        unique_roots = collect_unique_roots(pointers, has_vacuum, max_val)
         dtype = get_lowest_uint(len(unique_roots))
-        pointers = np.searchsorted(unique_roots, pointers).astype(dtype, copy=False)
-
-        return pointers, images
+        out = np.empty(pointers.size, dtype=dtype)
+        remap_roots(pointers, unique_roots, out)
+        return out, images
 
     def condense_images(self, images: NDArray[int]):
         """
         Converts Nx3 images into N images where each possible shift is represented
-        as a single uint8
-
-        Parameters
-        ----------
-        images : NDArray[int]
-            A Nx3 array where each entry indicates a shift across a periodic
-            boundary
-
-        Returns
-        -------
-        A 1D array of length N representing each cells shift
-
+        as a single uint8.
         """
-        shift_map = np.zeros((3, 3, 3), dtype=np.uint8)
-        shift_trans = np.array(list(itertools.product((-1, 0, 1), repeat=3)))
-        for shift_idx, (i, j, k) in enumerate(shift_trans):
-            shift_map[i, j, k] = shift_idx
-        images = shift_map[images[:, 0], images[:, 1], images[:, 2]]
-        return images
-
-    def _get_possible_saddle_connections(self):
-        labels = self.labels
-        images = self.images
-        neighbor_transforms, neighbor_dists = (
-            self.reference_grid.point_neighbor_transforms
-        )
-
-        # get edges
-        edge_mask = get_thin_basin_edges(
-            data=self.reference_grid.total,
-            labels=labels,
-            images=images,
-            neighbor_transforms=neighbor_transforms,
-            use_minima=self.use_minima,
-            vacuum_label=len(self.extrema_vox),
-        )
-        self._edge_mask = edge_mask
-
-        # get possible saddles
-        saddle_vox, saddle_connections = get_saddles_from_basins(
-            labels=labels,
-            images=images,
-            data=self.reference_grid.total,
-            edge_mask=edge_mask,
-            use_minima=self.use_minima,
-        )
-
-        # get values at each saddle
-        saddle_values = self.reference_grid.total[
-            saddle_vox[:, 0],
-            saddle_vox[:, 1],
-            saddle_vox[:, 2],
-        ]
-
-        return saddle_connections, saddle_vox, saddle_values
-
-    def _compute_best_saddles(self, connections, coords, values):
-        temp = np.sort(connections[:, :2], axis=1)
-
-        _, idx, inv = np.unique(
-            temp,
-            axis=0,
-            return_index=True,
-            return_inverse=True,
-        )
-
-        unique_connections = connections[idx]
-
-        best_vals, best_indices = get_single_point_saddles(
-            connection_values=values,
-            connection_indices=inv,
-            initial_indices=idx,
-            num_connections=len(unique_connections),
-        )
-
-        best_coords = coords[best_indices]
-        best_connections = connections[best_indices]
-
-        return best_connections, best_coords, best_vals
+        return condense_images_numba(images)
 
     def _generate_voxel_groups(self):
         # get labels for all ongrid extrema
@@ -696,109 +579,3 @@ class MethodBase:
         )
         # get final ongrid extrema groups
         self._generate_voxel_groups()
-
-    def _update_saddles(self):
-
-        logging.info("Locating potential saddle points")
-        t0 = time.time()
-        transforms, _ = self.reference_grid.point_neighbor_transforms
-        edge_mask = get_thin_basin_edges(
-            data=self.reference_grid.total,
-            labels=self.labels,
-            images=self.images,
-            neighbor_transforms=transforms,
-            use_minima=self.use_minima,
-            vacuum_label=len(self.extrema_vox),
-        )
-
-        # Get likely saddle mask
-        saddle_mask = find_potential_saddle_points(
-            data=self.reference_grid.total,
-            edge_mask=edge_mask,
-            lattice=self.reference_grid.matrix,
-            transforms=transforms,
-            use_minima=self.use_minima,
-        )
-        saddle_vox = np.argwhere(saddle_mask)
-
-        # get connections before refinement
-        saddle_connections = get_saddle_connections(
-            saddle_coords=saddle_vox,
-            data=self.reference_grid.total,
-            labels=self.labels,
-            images=self.images,
-            use_minima=self.use_minima,
-        )
-
-        if self.use_minima:
-            saddle_morses = np.array((1, 11, 21, 22), dtype=np.int64)
-        else:
-            saddle_morses = np.array((2, 10, 20, 21), dtype=np.int64)
-
-        # refine saddle positions
-        # NOTE: Theses settings seem to work well for the ELF. Charge density
-        # may need different values.
-        refined_coords, successes, ctypes = refine_critical_points(
-            critical_coords=saddle_vox,
-            data=self.reference_grid.total,
-            matrix=self.reference_grid.matrix,
-            target_indices=saddle_morses,
-            max_change=100,
-            max_iter=300,
-            grad_tol=5e-4,
-            h=1.0,
-            eig_rel_tol=1e-4,
-        )
-
-        # correct_types = np.where(np.isin(ctypes, saddle_morses))[0]
-        # refined_coords = refined_coords[correct_types]
-        # successes = successes[correct_types]
-        # saddle_connections = saddle_connections[correct_types]
-
-        # failure_indices = np.where(~successes | np.isin(ctypes, saddle_morses, invert=True))[0]
-        # failure_indices = np.where(~successes)[0]
-        # refined_coords[failure_indices] = saddle_vox[failure_indices]
-
-        shape = self.reference_grid.shape
-        important = remove_adjacent_saddles(
-            refined_vox=refined_coords,
-            shape=shape,
-        )
-        refined_coords = refined_coords[important]
-        saddle_connections = saddle_connections[important]
-
-        rounded = np.round(refined_coords).astype(np.int64) % shape
-        saddle_vox = rounded
-        # rebuild saddle mask
-        saddle_mask[:] = False
-        saddle_mask[
-            saddle_vox[:, 0],
-            saddle_vox[:, 1],
-            saddle_vox[:, 2],
-        ] = True
-
-        # resort vox
-        saddle_vox = np.argwhere(saddle_mask)
-
-        # remove low persistence saddles
-        important = remove_low_persistence_saddles(
-            data=self.reference_grid.total,
-            labels=self.labels,
-            saddle_mask=saddle_mask,
-            saddle_vox=saddle_vox,
-            persistence_tol=self.persistence_tol * 10,
-            matrix=self.reference_grid.matrix,
-            max_cart_offset=0.5,
-            min_cart_offset=self.reference_grid.max_point_dist * 2,
-            n_divide=3,
-        )
-
-        saddle_vox = saddle_vox[important]
-
-        self._saddle_vox = saddle_vox
-        self._saddle_frac = saddle_vox / shape
-        self._saddle_connections = saddle_connections[important]
-
-        t1 = time.time()
-        logging.info("Saddle Location Complete")
-        logging.info(f"Time: {round(t1-t0,2)}")

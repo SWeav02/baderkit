@@ -65,15 +65,20 @@ def get_elf_radius(
         num_points += 1
 
     # get the vector pointing from each point along the line to the next
-    step_vec = (neigh_coords - atom_coords) / (num_points - 1)
+    inv_nm1 = 1.0 / (num_points - 1)
+    sx = (neigh_coords[0] - atom_coords[0]) * inv_nm1
+    sy = (neigh_coords[1] - atom_coords[1]) * inv_nm1
+    sz = (neigh_coords[2] - atom_coords[2]) * inv_nm1
+    ax = atom_coords[0]
+    ay = atom_coords[1]
+    az = atom_coords[2]
 
-    # create arrays to store the values and labels along the bond
     values = np.empty(num_points, dtype=np.float64)
     labels = np.empty(num_points, dtype=np.int64)
-    # calculate the positions, values, and labels along the line in parallel
     for point_idx in range(num_points):
-        point = atom_coords + float(point_idx) * step_vec
-        x, y, z = point
+        x = ax + float(point_idx) * sx
+        y = ay + float(point_idx) * sy
+        z = az + float(point_idx) * sz
         values[point_idx] = interp_spline(x, y, z, data)
         label = int(interp_nearest(x, y, z, local_labels))
         label = label_map[label]
@@ -81,13 +86,11 @@ def get_elf_radius(
             labels[point_idx] = label
             continue
 
-        # For small cells its possible for this label to be incorrect.
-        # In poarticular it may assign to a translation of the actual atom. To
-        # test for this, we check if the vector from the point to the site is
-        # less than half a unit cell in any direction. This assumes the atom is
-        # fairly spherical (which is also an assumption of badelf itself).
-        vec = all_frac_coords[label] - point
-        if np.max(np.abs(vec)) > 0.5:
+        if (
+            abs(all_frac_coords[label, 0] - x) > 0.5
+            or abs(all_frac_coords[label, 1] - y) > 0.5
+            or abs(all_frac_coords[label, 2] - z) > 0.5
+        ):
             label += possible_vals
 
         labels[point_idx] = label
@@ -213,55 +216,41 @@ def get_elf_radius(
     if radius_index == -1 or radius_index == 0:
         return bond_dist * 0.5, 0.5, 3, True
 
-    # Now we want to refine the radius. First, we get the coordinate of the
-    # current radius
-    current_coord = atom_coords + radius_index * step_vec
-    ci, cj, ck = current_coord
-    current_value = interp_spline(ci, cj, ck, data)
-    # This point must be within one index of the true radius. We iteratively
-    # move a step closer to the true value, dividing the step by two after each
-    # iteration
-    # calculate number of steps needed to reach required resolution
-    # res = 1/line_res * 0.5^n
+    # Now refine the radius reusing already-computed values[radius_index]
+    ci = ax + radius_index * sx
+    cj = ay + radius_index * sy
+    ck = az + radius_index * sz
+    current_value = values[radius_index]
     resolution = 1e-8  # angstroms
-    n = round(math.log(resolution * line_res) / math.log(1 / 2))
+    n = round(math.log(resolution * line_res) / math.log(0.5))
     step_mult = 1.0
     i = 0
-    while (
-        i < n
-    ):  # numba seems to misinterperet range() when using parallel=True sometimes
-        step_mult /= 2.0
-        step = step_vec * step_mult
-        # get value above and below
-        ucoord = current_coord + step
-        ui, uj, uk = ucoord
-        dcoord = current_coord - step
-        di, dj, dk = dcoord
+    while i < n:
+        step_mult *= 0.5
+        dx = sx * step_mult
+        dy = sy * step_mult
+        dz = sz * step_mult
+        ui, uj, uk = ci + dx, cj + dy, ck + dz
+        di, dj, dk = ci - dx, cj - dy, ck - dz
         up_val = interp_spline(ui, uj, uk, data)
         down_val = interp_spline(di, dj, dk, data)
         if use_maximum:
-            # check which value is the highest and adjust our coord
             if up_val > current_value and up_val >= down_val:
                 current_value = up_val
-                # update coord
-                current_coord = ucoord
-                # update index
+                ci, cj, ck = ui, uj, uk
                 radius_index += step_mult
             elif down_val > current_value:
                 current_value = down_val
-                current_coord = dcoord
+                ci, cj, ck = di, dj, dk
                 radius_index -= step_mult
         else:
-            # check which value is the lowest and adjust our coord
             if up_val < current_value and up_val <= down_val:
                 current_value = up_val
-                # update coord
-                current_coord = ucoord
-                # update index
+                ci, cj, ck = ui, uj, uk
                 radius_index += step_mult
             elif down_val < current_value:
                 current_value = down_val
-                current_coord = dcoord
+                ci, cj, ck = di, dj, dk
                 radius_index -= step_mult
         i += 1
 
@@ -295,23 +284,18 @@ def get_all_atom_elf_radii(
     # 2 - metallic
     # 3 - nonbonding
 
-    some_failed = False
-    # get the radius for each bond
+    n_failed = 0
     for pair_idx in prange(len(site_indices)):
         site_idx = site_indices[pair_idx]
         neigh_idx = neigh_indices[pair_idx]
         bond_dist = neigh_dists[pair_idx]
-        # if these are equivalent atoms we can skip the process entirely and
-        # return a bond exactly halfway
         if equivalent_atoms[site_idx] == equivalent_atoms[neigh_idx]:
             atomic_radii[pair_idx] = bond_dist * 0.5
             bond_fracs[pair_idx] = 0.5
             radius_type[pair_idx] = 1
             continue
 
-        site_frac = site_frac_coords[
-            site_idx
-        ]  # taken from structure to avoid larger array
+        site_frac = site_frac_coords[site_idx]
         neigh_frac = neigh_frac_coords[pair_idx]
         radius, frac, rad_type, failed = get_elf_radius(
             data,
@@ -324,7 +308,7 @@ def get_all_atom_elf_radii(
             bond_dist,
         )
         if failed:
-            some_failed = True
+            n_failed += 1
         if reversed_bonds[pair_idx]:
             radius = bond_dist - radius
             frac = 1 - frac
@@ -332,7 +316,7 @@ def get_all_atom_elf_radii(
         bond_fracs[pair_idx] = frac
         radius_type[pair_idx] = rad_type
 
-    if some_failed:
+    if n_failed > 0:
         print(
             """At least one atoms radius could not be calculated. This is usually
               due to the atom having no core electrons, likely caused by the use

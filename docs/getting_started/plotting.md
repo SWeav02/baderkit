@@ -10,13 +10,24 @@ This will run the Bader analysis and open a simple plotting window displaying a 
 
 ## Implemented Plotters
 
-| Class Name | Implemented |
-|------------|-------------|
-| Structure  |:material-checkbox-marked-circle:{.green-check}|
-| Grid  |:material-checkbox-marked-circle:{.green-check}|
-| Bader  |:material-checkbox-marked-circle:{.green-check}|
-| Badelf  |:material-checkbox-marked-circle:{.green-check}|
-| ElfLabeler       |:material-close-box:{.red-x}|
-| ElfRadii       |:material-close-box:{.red-x}|
-| BasinOverlap       |:material-close-box:{.red-x}|
+| Class Name | PyVista Plotter | Scene / WebGL / Mesh Export |
+|------------|-----------------|-----------------------------|
+| Structure  |:material-checkbox-marked-circle:{.green-check}|:material-checkbox-marked-circle:{.green-check}|
+| Grid       |:material-checkbox-marked-circle:{.green-check}|:material-checkbox-marked-circle:{.green-check}|
+| Bader      |:material-checkbox-marked-circle:{.green-check}|:material-checkbox-marked-circle:{.green-check}|
+| Badelf     |:material-checkbox-marked-circle:{.green-check}|:material-checkbox-marked-circle:{.green-check}|
+| ElfLabeler |:material-checkbox-marked-circle:{.green-check}|:material-checkbox-marked-circle:{.green-check}|
+| ElfRadii   |:material-checkbox-marked-circle:{.green-check}|:material-checkbox-marked-circle:{.green-check}|
+| BasinOverlap |:material-checkbox-marked-circle:{.green-check}|:material-checkbox-marked-circle:{.green-check}|
+| CriticalPoints |:material-checkbox-marked-circle:{.green-check}|:material-checkbox-marked-circle:{.green-check}|
+
+## Zero-VTK Export & 2D Slices
+
+All grid-based plotters now support backend-agnostic exports built on the pure-Numba
+`baderkit.plotting.scene` engine:
+
+- `plotter.export_mesh("surface.glb")` — Export `.glb`, `.stl`, or `.obj`
+- `plotter.export_webgl_html("view.html")` — Standalone interactive Three.js HTML
+- `plotter.get_slice_data(hkl=(0, 0, 1), offset=0.5)` — 2D slice heatmap & contour lines
+- `plotter.to_scene_state()` — JSON-serializable camera, surface, atom, and bond state
 

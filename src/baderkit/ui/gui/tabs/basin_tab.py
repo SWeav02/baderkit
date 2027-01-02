@@ -134,25 +134,3 @@ class BasinTab(qw.QWidget):
                 # create table items
                 self.table.setItem(i, 0, qw.QTableWidgetItem(feature))
                 self.table.setCellWidget(i, 1, centered_widget(visible_widget))
-
-    # # Iterate all items and delete their widgets
-    # def clear_table_widgets(self):
-    #     top_items = [
-    #         self.table.topLevelItem(i) for i in range(self.table.topLevelItemCount())
-    #     ]
-    #     for item in top_items:
-    #         self._clear_item_widgets_recursive(item)
-
-    #     # finally clear the items themselves
-    #     self.table.clear()
-
-    # def _clear_item_widgets_recursive(self, item):
-    #     for col in range(self.table.columnCount()):
-    #         widget = self.table.itemWidget(item, col)
-    #         if widget:
-    #             self.table.removeItemWidget(item, col)
-    #             widget.deleteLater()
-
-    #     # recurse into children
-    #     for i in range(item.childCount()):
-    #         self._clear_item_widgets_recursive(item.child(i))

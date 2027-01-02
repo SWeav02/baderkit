@@ -939,3 +939,119 @@ class GridPlotter(StructurePlotter):
         else:
             image = p.get_plot_screenshot(return_image=True, **write_kwargs)
             return image
+
+    def get_slice_data(
+        self,
+        hkl: tuple[int, int, int] = (0, 0, 1),
+        offset: float = 0.5,
+        resolution: int = 120,
+        contour_levels: int = 10,
+    ) -> dict:
+        """Extract a 2D crystallographic (h, k, l) slice with optional contour lines."""
+        from baderkit.plotting.scene.mesh_builder import build_slice_plane
+
+        return build_slice_plane(
+            self.grid,
+            hkl=hkl,
+            offset=offset,
+            resolution=resolution,
+            contour_levels=contour_levels,
+        )
+
+    def export_mesh(self, filename: str | Path, downsample: int = 1) -> Path:
+        """Export the current isosurface to .glb, .stl, or .obj using pure-Numba extraction."""
+        from baderkit.plotting.scene import (
+            build_isosurface,
+            export_glb,
+            export_obj,
+            export_stl,
+        )
+
+        path = Path(filename)
+        mesh = build_isosurface(
+            self.grid,
+            iso_value=float(self._iso_value),
+            smooth=bool(self._smooth_surface),
+            smooth_iterations=int(self._smooth_iterations),
+            downsample=downsample,
+        )
+        ext = path.suffix.lower()
+        if ext == ".stl":
+            return export_stl(mesh, path)
+        if ext == ".obj":
+            return export_obj(mesh, path)
+        if ext == ".glb":
+            rgb = self._surface_color.float_rgb
+            return export_glb(
+                mesh,
+                path,
+                color=(rgb[0], rgb[1], rgb[2], float(self._surface_opacity)),
+            )
+        raise ValueError(f"Unsupported mesh format '{ext}'. Use .glb, .stl, or .obj.")
+
+    def export_webgl_html(self, filename: str | Path, downsample: int = 1) -> Path:
+        """Export a standalone interactive Three.js HTML visualization (no VTK needed)."""
+        from baderkit.plotting.scene import (
+            build_atoms_and_bonds,
+            build_isosurface,
+            export_webgl_html,
+        )
+
+        state = self.to_scene_state()
+        atoms_data = build_atoms_and_bonds(
+            self.grid.structure,
+            atom_style=state.atoms,
+            bond_style=state.bonds,
+            bounds=state.bounds,
+            polyhedra_style=state.polyhedra,
+        )
+        mesh = build_isosurface(
+            self.grid,
+            iso_value=float(self._iso_value),
+            smooth=bool(self._smooth_surface),
+            smooth_iterations=int(self._smooth_iterations),
+            downsample=downsample,
+        )
+        return export_webgl_html(
+            atoms_data=atoms_data,
+            filename=filename,
+            surface_mesh=mesh,
+            surface_color=self._surface_color.hex_rgb,
+            surface_opacity=float(self._surface_opacity),
+        )
+
+    def to_scene_state(self):
+        """Serialize grid, surface, atom, bond, and camera state to SceneState."""
+        from baderkit.plotting.scene.state import SurfaceLayer
+
+        state = super().to_scene_state()
+        state.surfaces = [
+            SurfaceLayer(
+                id="primary",
+                grid_name=getattr(self, "_grid_name", "reference_grid"),
+                iso_value=float(self._iso_value),
+                visible=bool(self._show_surface),
+                show_negative=bool(self._show_negative_surface),
+                negative_iso_value=self._negative_iso_value,
+                color=(
+                    self._surface_color.hex_rgb
+                    if hasattr(self._surface_color, "hex_rgb")
+                    else str(self._surface_color)
+                ),
+                negative_color=(
+                    self._negative_surface_color.hex_rgb
+                    if hasattr(self._negative_surface_color, "hex_rgb")
+                    else str(self._negative_surface_color)
+                ),
+                colormap=str(self._colormap),
+                use_solid_color=bool(self._use_solid_surface_color),
+                opacity=float(self._surface_opacity),
+                show_caps=bool(self._show_caps),
+                cap_opacity=float(self._cap_opacity),
+                smooth=bool(self._smooth_surface),
+                smooth_iterations=int(self._smooth_iterations),
+                metallicness=float(self._surface_metallicness),
+                roughness=float(self._surface_roughness),
+            )
+        ]
+        return state

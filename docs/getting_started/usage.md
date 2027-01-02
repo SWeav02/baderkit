@@ -121,8 +121,10 @@ Classes in BaderKit are constructed to follow the same usage pattern. Though we 
         conda activate my_env
         ```
 
-    2. Launch the GUI Applitcation
+    2. Launch the BaderKit Studio GUI application (or pass `--legacy-qt` for the legacy Qt window)
 
         ```bash
         baderkit gui
         ```
+
+    See [BaderKit Studio GUI](gui.md) for multi-tab workspace features, `.bkit` sessions, and standalone desktop installers.

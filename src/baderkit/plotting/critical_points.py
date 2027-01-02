@@ -7,8 +7,8 @@ from scipy.spatial import ConvexHull
 
 from baderkit.critical_points import CriticalPoints
 
-from .defaults import CONNECTION_COLORS, CRIT_COLORS
-from .grid import GridPlotter
+from .base.defaults import CONNECTION_COLORS, CRIT_COLORS
+from .toolkit.grid import GridPlotter
 
 # TODO:
 # get integral paths rather than just connections

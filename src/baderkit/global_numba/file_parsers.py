@@ -5,76 +5,41 @@ import logging
 import math
 import mmap
 import warnings
-from enum import Enum
 from pathlib import Path
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 from numpy.typing import NDArray
 from pymatgen.core import Element, Lattice, Structure
-from pymatgen.io.vasp import Poscar, Potcar
+
+from baderkit.toolkit.formats import Format
 
 
-# We list all available import/export formats that we've worked on for consistency
-# here
-class Format(str, Enum):
-    vasp = "vasp"
-    cube = "cube"
-    hdf5 = "hdf5"
-    xsf = "xsf"
-    elk = "elk"
-
-    @property
-    def writer(self):
-        return {
-            Format.vasp: "write_vasp",
-            Format.cube: "write_cube",
-            Format.hdf5: "to_hdf5",
-            Format.xsf: "write_xsf",
-        }[self]
-
-    @property
-    def reader(self):
-        return {
-            Format.vasp: "from_vasp",
-            Format.cube: "from_cube",
-            Format.hdf5: "from_hdf5",
-            Format.xsf: "from_xsf",
-            Format.elk: "from_elk",
-        }[self]
-
-    @property
-    def suffix(self):
-        return {
-            Format.vasp: "",
-            Format.cube: ".cube",
-            Format.hdf5: ".h5",
-            Format.xsf: ".xsf",
-            Format.elk: ".OUT",
-        }[self]
+@njit(parallel=True, cache=True)
+def _round_to_sig_figs_1d(arr, out, num_sig_figs):
+    n = arr.size
+    for i in prange(n):
+        v = arr[i]
+        if v == 0.0:
+            out[i] = 0.0
+        else:
+            factor = 10.0 ** (num_sig_figs - math.floor(math.log10(abs(v))) - 1)
+            out[i] = round(v * factor) / factor
 
 
-def round_to_sig_figs(array, num_sig_figs):
-    arr = np.asarray(array, dtype=float, order="K")  # no copy if already float
-    out = arr.copy()  # unavoidable, rounding must produce new values
-    with np.errstate(divide="ignore", invalid="ignore"):
-        np.abs(out, out=out)  # out = |array|
-        np.log10(out, out=out)  # out = log10(|array|)
-        np.floor(out, out=out)  # out = floor(log10(|array|))
-        np.subtract(
-            num_sig_figs - 1, out, out=out
-        )  # out = num_sig_figs - floor(log10(|array|)) - 1
-        np.power(
-            10.0, out, out=out
-        )  # out = 10 ** (num_sig_figs - floor(log10(|array|)) - 1)
-        np.multiply(array, out, out=out)  # out = array * factor
-        np.round(out, 0, out=out)  # out = round(array * factor)
-        np.divide(
-            out,
-            np.power(10.0, num_sig_figs - np.floor(np.log10(np.abs(array))) - 1),
-            out=out,
-        )  # adjust
-    out[array == 0] = 0.0
+def round_to_sig_figs(array, num_sig_figs, out=None):
+    arr = np.asarray(array, dtype=np.float64, order="K")
+    if out is None:
+        out = np.empty_like(arr)
+    if (arr.flags.c_contiguous and out.flags.c_contiguous) or (
+        arr.flags.f_contiguous and out.flags.f_contiguous
+    ):
+        _round_to_sig_figs_1d(arr.ravel(order="K"), out.ravel(order="K"), num_sig_figs)
+    else:
+        arr_c = np.ascontiguousarray(arr)
+        tmp = np.empty(arr_c.shape, dtype=np.float64)
+        _round_to_sig_figs_1d(arr_c.ravel(), tmp.ravel(), num_sig_figs)
+        out[...] = tmp
     return out
 
 
@@ -96,43 +61,68 @@ def infer_significant_figures(values, max_figs=20, sample_size=1000):
     int
         Estimated number of significant figures in the data.
     """
-    # mask values that are equal to zero in case data is sparse
-    values = values[values != 0]
-
-    if len(values) == 0:
-        # we have no way of guessing, so we return the max
+    arr = np.asarray(values, dtype=np.float64).ravel()
+    n_total = arr.size
+    if n_total == 0:
         return max_figs
 
-    # Random sample
-    if len(values) > sample_size:
-        values = np.random.choice(values, sample_size, replace=False)
+    # Sample flat indices directly to avoid copying the entire non-zero 3D grid
+    if n_total <= sample_size * 4:
+        nonzero = arr[arr != 0]
+        if nonzero.size == 0:
+            return max_figs
+        if nonzero.size > sample_size:
+            sample = np.random.choice(nonzero, sample_size, replace=False)
+        else:
+            sample = nonzero
+    else:
+        rng = np.random.default_rng()
+        draw_size = min(n_total, sample_size * 8)
+        idx = rng.integers(0, n_total, size=draw_size)
+        sample = arr[idx]
+        sample = sample[sample != 0]
+        if sample.size >= sample_size:
+            sample = sample[:sample_size]
+        elif sample.size == 0:
+            nonzero = arr[arr != 0]
+            if nonzero.size == 0:
+                return max_figs
+            sample = (
+                rng.choice(nonzero, sample_size, replace=False)
+                if nonzero.size > sample_size
+                else nonzero
+            )
 
     # Increase sig figs until there is no difference from the values
     for n in range(1, max_figs + 1):
-        # round to the number of sig figs
-        rounded = round_to_sig_figs(values, n)
-        # get the largest difference from the original values
-        max_diff = np.max(np.abs(rounded - values))
-        # if the difference is less than floating point error, this is our
-        # guess for the sig figs
+        rounded = round_to_sig_figs(sample, n)
+        max_diff = np.max(np.abs(rounded - sample))
         if max_diff < 1e-15:
             return n
 
-    # If we never reach tolerance, assume full precision
     return max_figs
 
 
-def check_elf(data: NDArray[float]):
-    # get the number of points outside the range of ELF
-    mask = data > 1.0
-    num_over = np.count_nonzero(mask)
-
-    # if less than 1% are above our range we consider the data to be ELF like.
-    # This helps for codes that sometimes give large values above expected (e.g. ELK)
-    num_points = np.prod(data.shape)
-    if num_over / num_points > 0.01:
-        return False
+@njit(cache=True)
+def _check_elf_numba(flat):
+    n = flat.size
+    limit = int(n * 0.01)
+    num_over = 0
+    for i in range(n):
+        if flat[i] > 1.0:
+            num_over += 1
+            if num_over > limit:
+                return False
     return True
+
+
+def check_elf(data: NDArray[float]):
+    arr = np.asarray(data)
+    if arr.size == 0:
+        return True
+    if arr.flags.c_contiguous or arr.flags.f_contiguous:
+        return _check_elf_numba(arr.ravel(order="K"))
+    return _check_elf_numba(arr.ravel())
 
 
 def detect_volume_format(filename: str | Path):
@@ -284,7 +274,8 @@ def read_vasp(filename, total_only: bool, is_elf: bool = None):
                 )
                 atom_types = [f"Z{i}" for i in range(len(atom_counts))]
             else:
-                # try:
+                from pymatgen.io.vasp import Potcar
+
                 with warnings.catch_warnings(action="ignore"):
                     potcar = Potcar.from_file(path.parent / "POTCAR")
                 atom_types = potcar.symbols
@@ -365,20 +356,19 @@ def read_vasp(filename, total_only: bool, is_elf: bool = None):
             block_bytes = mm[pos : pos + nbytes_per_block]  # returns bytes (one copy)
             pos_block_end = pos + nbytes_per_block
 
-            # 2) decode and parse with numpy
-            # latin1 is the fastest 1:1 mapping decode
+            # 2) decode and parse with numpy, releasing intermediates immediately
             text = block_bytes.decode("latin1")
+            del block_bytes
             arr = np.fromstring(text, sep=" ", count=nvals, dtype=np.float64)
+            del text
             if arr.size < nvals:
                 # incomplete block or EOF
-                logging.warn("End of file reached before expected")
+                logging.warning("End of file reached before expected")
                 break
 
             # 3) reshape noting VASP's Fortran ordering
-            grid = arr.reshape((nx, ny, nz), order="F")
-
-            # Optional: make C-contiguous if you want to index in C-order quickly
-            grid = np.ascontiguousarray(grid)
+            grid = np.ascontiguousarray(arr.reshape((nx, ny, nz), order="F"))
+            del arr
 
             # move pos to end of block
             pos = pos_block_end
@@ -531,19 +521,19 @@ def read_cube(
         mm = mmap.mmap(fb.fileno(), 0, access=mmap.ACCESS_READ)
         # read the rest of the file
         block_bytes = mm[data_start_offset:]  # returns bytes (one copy)
-        # decode and parse with numpy
-        # latin1 is the fastest 1:1 mapping decode
+        # decode and parse with numpy, releasing intermediates immediately
         text = block_bytes.decode("latin1")
+        del block_bytes
         arr = np.fromstring(text, sep=" ", count=ngrid, dtype=np.float64)
+        del text
 
         if arr.size < ngrid:
             # incomplete block or EOF
-            logging.warn("End of file reached before expected")
+            logging.warning("End of file reached before expected")
         # reshape noting VASP's Fortran ordering
-        # arr = arr.reshape(shape, order="F")
-        arr = arr.reshape(shape, order="F")
-        arr = np.transpose(arr, (2, 1, 0))
-        arr = np.ascontiguousarray(arr)
+        arr = np.ascontiguousarray(
+            np.transpose(arr.reshape(shape, order="F"), (2, 1, 0))
+        )
 
         mm.close()
 
@@ -559,11 +549,9 @@ def read_cube(
         if bohr_units:
             arr *= 1.88973**3
 
-    data = {}
-    data["total"] = arr
-
-    # apply sig figs to array
-    data["total"] = round_to_sig_figs(data["total"], sig_figs)
+    # apply sig figs in-place
+    round_to_sig_figs(arr, sig_figs, out=arr)
+    data = {"total": arr}
 
     return structure, data, ion_charges, origin, sig_figs, is_elf
 
@@ -653,15 +641,16 @@ def read_xsf(filename: str | Path, is_elf: bool = None):
         # decode and parse with numpy
         # latin1 is the fastest 1:1 mapping decode
         text = block_bytes.decode("latin1")
+        del block_bytes
 
         arr = np.fromstring(text, sep=" ", count=int(ngrid), dtype=np.float64)
+        del text
 
         if arr.size < ngrid:
             # incomplete block or EOF
-            logging.warn("End of file reached before expected")
+            logging.warning("End of file reached before expected")
         # reshape noting VASP's Fortran ordering
         arr = arr.reshape(shape, order="F")
-        arr = np.ascontiguousarray(arr)
 
         mm.close()
 
@@ -684,10 +673,8 @@ def read_xsf(filename: str | Path, is_elf: bool = None):
     # Read volumetric data
     ###########################################################################
 
-    # Remove periodic duplicate endpoints
-    arr = arr[:-1, :-1, :-1]
-
-    arr = np.ascontiguousarray(arr)
+    # Remove periodic duplicate endpoints and make C-contiguous once
+    arr = np.ascontiguousarray(arr[:-1, :-1, :-1])
 
     ###########################################################################
     # Convert density -> vasp conventions
@@ -772,19 +759,21 @@ def parse_elk_3d_file(input_file):
         first_line = f.readline()
         grid_tokens = first_line.split(":")[0].split()
         n1, n2, n3 = int(grid_tokens[0]), int(grid_tokens[1]), int(grid_tokens[2])
+        raw_text = f.read()
 
-        data_cols = []
-        for line in f:
-            if line.strip():
-                parts = line.split()
-                if len(parts) >= 4:
-                    # Dynamically set up data tracks based on column count
-                    if not data_cols:
-                        num_data_fields = len(parts) - 3  # 1 for scalar, 3 for vector
-                        data_cols = [[] for _ in range(num_data_fields)]
-
-                    for j in range(num_data_fields):
-                        data_cols[j].append(float(parts[3 + j]))
+    # Determine number of columns from first non-empty line
+    ncols = 4
+    for line in raw_text.splitlines():
+        if line.strip():
+            ncols = len(line.split())
+            break
+    arr = np.fromstring(raw_text, sep=" ", dtype=np.float64)
+    del raw_text
+    if arr.size == 0:
+        return n1, n2, n3, []
+    arr = arr.reshape(-1, ncols)
+    num_data_fields = ncols - 3
+    data_cols = [arr[:, 3 + j] for j in range(num_data_fields)]
 
     return n1, n2, n3, data_cols
 
@@ -905,27 +894,24 @@ def format_fortran_arr(mants, exps, line_len):
         return "\n".join(rows) + "\n"
 
 
-def write_vasp_data(file, arr, chunk_lines=50, line_len=5):
-    # calculate chunk size
+def write_vasp_data(file, arr, chunk_lines=1000, line_len=5):
+    # calculate chunk size so memory stays bounded regardless of grid size
     chunk_size = line_len * chunk_lines
-    # flatten array in Fortran order (z fastest)
     flat = arr.ravel(order="F")
-    # create placeholder for mantissa and exponent in fortran scientific notation
-    mant = np.zeros_like(flat, dtype=float)
-    exp = np.zeros_like(flat, dtype=int)
-    # mask out places where value is 0
-    nonzero = flat != 0
-    # update exponent and mantissa arrays with appropriate values. Note we add 1 to
-    # the exp for fortran formatting later and multiply the mant so it is an
-    # integer with a length of 10 digits
-    exp[nonzero] = np.floor(np.log10(np.abs(flat[nonzero]))) + 1
-    mant[nonzero] = (flat[nonzero] / (10.0 ** exp[nonzero])) * 1e11
-    mant = np.round(mant).astype(np.int64)
+    n = len(flat)
 
-    for i in range(0, len(flat), chunk_size):
-        formatted = format_fortran_arr(
-            mant[i : i + chunk_size], exp[i : i + chunk_size], line_len
-        )
+    for i in range(0, n, chunk_size):
+        chunk = flat[i : i + chunk_size]
+        mant = np.zeros(chunk.size, dtype=np.float64)
+        exp = np.zeros(chunk.size, dtype=np.int64)
+        nonzero = chunk != 0
+        if np.any(nonzero):
+            nz_vals = chunk[nonzero]
+            nz_exp = np.floor(np.log10(np.abs(nz_vals))).astype(np.int64) + 1
+            exp[nonzero] = nz_exp
+            mant[nonzero] = (nz_vals / (10.0**nz_exp)) * 1e11
+        mant_int = np.round(mant).astype(np.int64)
+        formatted = format_fortran_arr(mant_int, exp, line_len)
         if formatted:
             file.write(formatted)
 
@@ -943,6 +929,8 @@ def write_vasp(
     structure = grid.structure
     data = grid.data
     data_aug = grid.data_aug
+
+    from pymatgen.io.vasp import Poscar
 
     poscar = Poscar(structure)
     lattice_matrix = structure.lattice.matrix
@@ -1068,13 +1056,18 @@ def write_cube(
 
     with open(cube_path, "w", encoding="utf-8") as file:
         file.write(header)
+        buf = []
         for line in flat:
-            formatted = [f"{float(d):13.5E}" for d in line]
+            formatted = [f"{d:13.5E}" for d in line.tolist()]
             if not formatted:
                 continue
-            # join 6 entries per line, then join lines and add final newline
-            rows = ("".join(formatted[i : i + 6]) for i in range(0, len(formatted), 6))
-            file.write("\n".join(rows) + "\n")
+            for i in range(0, len(formatted), 6):
+                buf.append("".join(formatted[i : i + 6]))
+            if len(buf) >= 2048:
+                file.write("\n".join(buf) + "\n")
+                buf.clear()
+        if buf:
+            file.write("\n".join(buf) + "\n")
 
 
 def write_xsf(
@@ -1147,13 +1140,18 @@ def write_xsf(
 
     with open(cube_path, "w", encoding="utf-8") as file:
         file.write(header)
+        buf = []
         for line in flat:
-            formatted = [f"{float(d):13.5E}" for d in line]
+            formatted = [f"{d:13.5E}" for d in line.tolist()]
             if not formatted:
                 continue
-            # join 6 entries per line, then join lines and add final newline
-            rows = ("".join(formatted[i : i + 6]) for i in range(0, len(formatted), 6))
-            file.write("\n".join(rows) + "\n")
+            for i in range(0, len(formatted), 6):
+                buf.append("".join(formatted[i : i + 6]))
+            if len(buf) >= 2048:
+                file.write("\n".join(buf) + "\n")
+                buf.clear()
+        if buf:
+            file.write("\n".join(buf) + "\n")
 
 
 ###############################################################################

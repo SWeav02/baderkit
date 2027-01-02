@@ -7,100 +7,163 @@ from numpy.typing import NDArray
 from baderkit.global_numba.voronoi import get_plane_dist
 
 
+@njit(cache=True)
+def _build_plane_groups(site_indices, site_transforms):
+    n_planes = len(site_indices)
+    if n_planes == 0:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=site_indices.dtype),
+        )
+    # Count groups
+    n_groups = 1
+    prev_s = site_indices[0]
+    prev_t = site_transforms[0]
+    for p in range(1, n_planes):
+        if site_indices[p] != prev_s or site_transforms[p] != prev_t:
+            n_groups += 1
+            prev_s = site_indices[p]
+            prev_t = site_transforms[p]
+
+    group_starts = np.empty(n_groups, dtype=np.int64)
+    group_ends = np.empty(n_groups, dtype=np.int64)
+    group_sites = np.empty(n_groups, dtype=site_indices.dtype)
+
+    g = 0
+    group_starts[0] = 0
+    prev_s = site_indices[0]
+    prev_t = site_transforms[0]
+    group_sites[0] = prev_s
+    for p in range(1, n_planes):
+        if site_indices[p] != prev_s or site_transforms[p] != prev_t:
+            group_ends[g] = p
+            g += 1
+            group_starts[g] = p
+            prev_s = site_indices[p]
+            prev_t = site_transforms[p]
+            group_sites[g] = prev_s
+    group_ends[g] = n_planes
+    return group_starts, group_ends, group_sites
+
+
+@njit(parallel=True, cache=True)
+def _collect_unassigned(labels, exclude_mask, max_val):
+    nx, ny, nz = labels.shape
+    row_counts = np.zeros(nx, dtype=np.int64)
+    for i in prange(nx):
+        c = 0
+        for j in range(ny):
+            for k in range(nz):
+                if labels[i, j, k] == max_val and not exclude_mask[i, j, k]:
+                    c += 1
+        row_counts[i] = c
+    offsets = np.empty(nx, dtype=np.int64)
+    total = 0
+    for i in range(nx):
+        offsets[i] = total
+        total += row_counts[i]
+    coords = np.empty((total, 3), dtype=np.int32)
+    if total == 0:
+        return coords
+    for i in prange(nx):
+        if row_counts[i] == 0:
+            continue
+        pos = offsets[i]
+        for j in range(ny):
+            for k in range(nz):
+                if labels[i, j, k] == max_val and not exclude_mask[i, j, k]:
+                    coords[pos, 0] = i
+                    coords[pos, 1] = j
+                    coords[pos, 2] = k
+                    pos += 1
+    return coords
+
+
 @njit(parallel=True, cache=True)
 def get_in_partition_assignments(
     data: NDArray,
-    labels: NDArray,  # previous assignments
+    labels: NDArray,
     site_indices: NDArray,
     site_transforms: NDArray,
     plane_equations: NDArray,
     exclude_mask: NDArray,
     min_plane_dist: float,
-    max_val: int,  # total possible regions with assigned charge/volume
-    lattice_matrix: NDArray,  # lattice matrix with row vectors
+    max_val: int,
+    lattice_matrix: NDArray,
 ):
     nx, ny, nz = data.shape
 
-    # get single grid to cartesian matrix
-    grid2cart = np.empty((3, 3), dtype=np.float64)
-    for i in range(3):
-        for j in range(3):
-            grid2cart[i, j] = lattice_matrix[i, j] / data.shape[i]
+    g00 = lattice_matrix[0, 0] / nx
+    g01 = lattice_matrix[0, 1] / nx
+    g02 = lattice_matrix[0, 2] / nx
+    g10 = lattice_matrix[1, 0] / ny
+    g11 = lattice_matrix[1, 1] / ny
+    g12 = lattice_matrix[1, 2] / ny
+    g20 = lattice_matrix[2, 0] / nz
+    g21 = lattice_matrix[2, 1] / nz
+    g22 = lattice_matrix[2, 2] / nz
 
-    # create trackers for charge/volume
-    charges = np.zeros(max_val, dtype=np.float64)
-    volumes = np.zeros(max_val, dtype=np.float64)
+    group_starts, group_ends, group_sites = _build_plane_groups(
+        site_indices, site_transforms
+    )
+    n_groups = group_starts.size
+    neg_min_dist = -min_plane_dist
 
-    ###########################################################################
-    # Fully inside partitioning assignments
-    ###########################################################################
-    # Most of our points will sit fully inside a single points partitioning. For
-    # these points, we can assign all of their charge/volume immediately. We handle
-    # points lying near or outside the planes later
+    slice_charges = np.zeros((nx, max_val), dtype=np.float64)
+    slice_volumes = np.zeros((nx, max_val), dtype=np.int64)
 
     for i in prange(nx):
+        xi = i * g00
+        yi = i * g01
+        zi = i * g02
         for j in range(ny):
+            xij = xi + j * g10
+            yij = yi + j * g11
+            zij = zi + j * g12
             for k in range(nz):
-                # If this voxel is part of an nna or the vacuum we skip
                 if exclude_mask[i, j, k]:
+                    lbl = labels[i, j, k]
+                    if lbl < max_val:
+                        slice_charges[i, lbl] += data[i, j, k]
+                        slice_volumes[i, lbl] += 1
                     continue
-                # create a tracker for which atom assignment we have
-                current_site = -1
-                current_transform = -1
-                atom_assigned = False
-                # Calculate the distance to each plane
-                for plane_idx, (
-                    site_idx,
-                    site_transform,
-                    plane_equation,
-                ) in enumerate(zip(site_indices, site_transforms, plane_equations)):
-                    # if our site index is new, check if we successfully assigned
-                    # to our previous atom
-                    if site_idx != current_site or current_transform != site_transform:
-                        if atom_assigned:
-                            # atom_assigned is True, we've found our assignment
+
+                ci = xij + k * g20
+                cj = yij + k * g21
+                ck = zij + k * g22
+                assigned_site = -1
+                for g in range(n_groups):
+                    start = group_starts[g]
+                    end = group_ends[g]
+                    inside = True
+                    for p in range(start, end):
+                        if (
+                            get_plane_dist((ci, cj, ck), plane_equations[p])
+                            > neg_min_dist
+                        ):
+                            inside = False
                             break
-                        else:
-                            # otherwise, reset the assignment
-                            atom_assigned = True
-                            current_site = site_idx
-                            current_transform = site_transform
-                    # if the site/transform isn't new, check if we already found
-                    # a plane where the voxel sits outside the partitioning. If so,
-                    # we continue
-                    elif not atom_assigned:
-                        continue
+                    if inside:
+                        assigned_site = group_sites[g]
+                        break
 
-                    # get cartesian coords (equivalent to point @ matrix)
-                    ci = i * grid2cart[0, 0] + j * grid2cart[1, 0] + k * grid2cart[2, 0]
-                    cj = i * grid2cart[0, 1] + j * grid2cart[1, 1] + k * grid2cart[2, 1]
-                    ck = i * grid2cart[0, 2] + j * grid2cart[1, 2] + k * grid2cart[2, 2]
+                if assigned_site >= 0:
+                    labels[i, j, k] = assigned_site
+                    slice_charges[i, assigned_site] += data[i, j, k]
+                    slice_volumes[i, assigned_site] += 1
+                else:
+                    lbl = labels[i, j, k]
+                    if lbl < max_val:
+                        slice_charges[i, lbl] += data[i, j, k]
+                        slice_volumes[i, lbl] += 1
 
-                    # calculate the distance to the plane
-                    dist = get_plane_dist(
-                        point=(ci, cj, ck),
-                        plane_equation=plane_equation,
-                    )
-
-                    # If we are under the plane and not close enough to intersect
-                    # it, we can continue. "Under" corresponds to a negative value
-                    if dist > -min_plane_dist:
-                        atom_assigned = False
-
-                if atom_assigned:
-                    # If we have an assignment, label it
-                    labels[i, j, k] = current_site
-
-    # assign charge/volume from whole assignments
-    for i in [idx for idx in range(nx)]:
-        # for i in range(nx):
-        for j in range(ny):
-            for k in range(nz):
-                label = labels[i, j, k]
-                if label == max_val:
-                    continue
-                charges[label] += data[i, j, k]
-                volumes[label] += 1
+    charges = np.zeros(max_val, dtype=np.float64)
+    volumes = np.zeros(max_val, dtype=np.float64)
+    for i in range(nx):
+        for s in range(max_val):
+            charges[s] += slice_charges[i, s]
+            volumes[s] += float(slice_volumes[i, s])
     return labels, charges, volumes
 
 
@@ -117,33 +180,36 @@ def get_outside_partition_assignments(
     max_val,
 ):
     nx, ny, nz = data.shape
+    unassigned_indices = _collect_unassigned(labels, exclude_mask, max_val)
+    num_unassigned = unassigned_indices.shape[0]
+    if num_unassigned == 0:
+        return labels, charges, volumes
 
-    # get unassigned points (exclude vacuum)
-    unassigned_indices = np.argwhere((labels == max_val) & ~exclude_mask)
-    num_unassigned = len(unassigned_indices)
-
-    # create array to store site fractions. We only store up to a set number
     max_fracs = 10
     site_assignments = np.empty((num_unassigned, max_fracs), dtype=np.uint32)
     site_fractions = np.zeros((num_unassigned, max_fracs), dtype=np.float64)
 
-    # loop over unassigned points
+    n_trans = sphere_transforms.shape[0]
+    n_breaks = len(transform_breaks)
+
     for point_idx in prange(num_unassigned):
-        i, j, k = unassigned_indices[point_idx]
-        # create an array to track assignment counts on each atom
-        site_counts = np.zeros(max_val, dtype=np.float64)
-        found_sites = []
+        i = unassigned_indices[point_idx, 0]
+        j = unassigned_indices[point_idx, 1]
+        k = unassigned_indices[point_idx, 2]
+        # Small local touched-site arrays avoid allocating np.zeros(max_val) per voxel
+        local_sites = np.empty(16, dtype=np.int64)
+        local_counts = np.empty(16, dtype=np.float64)
+        local_cap = 16
+        n_found = 0
         total_counts = 0.0
-        # loop over transforms, iteratively increasing the sphere radius and checking
-        # for assignments
         break_idx = 0
         current_break = transform_breaks[0]
         found = False
-        for trans_idx, ((si, sj, sk), dist) in enumerate(
-            zip(sphere_transforms, transform_dists)
-        ):
 
-            # check if this neighbor has an assignment
+        for trans_idx in range(n_trans):
+            si = sphere_transforms[trans_idx, 0]
+            sj = sphere_transforms[trans_idx, 1]
+            sk = sphere_transforms[trans_idx, 2]
             ni = (i + si) % nx
             nj = (j + sj) % ny
             nk = (k + sk) % nz
@@ -151,61 +217,73 @@ def get_outside_partition_assignments(
 
             if label < max_val:
                 found = True
-                if site_counts[label] == 0.0:
-                    found_sites.append(label)
-                portion = 1 / dist
-                site_counts[label] += portion
+                portion = 1.0 / transform_dists[trans_idx]
                 total_counts += portion
+                pos = -1
+                for p in range(n_found):
+                    if local_sites[p] == label:
+                        pos = p
+                        break
+                if pos >= 0:
+                    local_counts[pos] += portion
+                else:
+                    if n_found == local_cap:
+                        new_cap = local_cap * 2
+                        ns = np.empty(new_cap, dtype=np.int64)
+                        nc = np.empty(new_cap, dtype=np.float64)
+                        for p in range(n_found):
+                            ns[p] = local_sites[p]
+                            nc[p] = local_counts[p]
+                        local_sites = ns
+                        local_counts = nc
+                        local_cap = new_cap
+                    local_sites[n_found] = label
+                    local_counts[n_found] = portion
+                    n_found += 1
 
-            # check if we've found nearby sites and checked one shell further
             if trans_idx == current_break and found:
-                # condense site counts
-                reduced_counts = np.empty(len(found_sites), dtype=np.float64)
-                for idx, site in enumerate(found_sites):
-                    reduced_counts[idx] = site_counts[site]
-                # if we have more sites than our max allowed, we cut down the
-                # smallest fractions
-                if len(reduced_counts) > max_fracs:
-                    sorted_counts = np.argsort(reduced_counts)[:max_fracs]
-                    # update total counts
-                    reduced_counts = reduced_counts[sorted_counts]
-                    total_counts = reduced_counts.sum()
-                    found_sites = [found_sites[idx] for idx in sorted_counts]
-                # update our site/frac array
-                for idx, (site, frac) in enumerate(zip(found_sites, reduced_counts)):
-                    site_assignments[point_idx, idx] = site
-                    site_fractions[point_idx, idx] = frac / total_counts
+                if n_found > max_fracs:
+                    order = np.argsort(local_counts[:n_found])[-max_fracs:][::-1]
+                    new_total = 0.0
+                    for idx in range(max_fracs):
+                        new_total += local_counts[order[idx]]
+                    inv_total = 1.0 / new_total
+                    for idx in range(max_fracs):
+                        o = order[idx]
+                        site_assignments[point_idx, idx] = local_sites[o]
+                        site_fractions[point_idx, idx] = local_counts[o] * inv_total
+                else:
+                    inv_total = 1.0 / total_counts
+                    for idx in range(n_found):
+                        site_assignments[point_idx, idx] = local_sites[idx]
+                        site_fractions[point_idx, idx] = local_counts[idx] * inv_total
                 break
-
-            # if we've hit the end of this sphere's range, check if we have an
-            # assignment
             elif trans_idx == current_break:
-                # Increase next stopping point
                 break_idx += 1
-                if break_idx == len(transform_breaks):
+                if break_idx == n_breaks:
                     break
                 current_break = transform_breaks[break_idx]
 
-    # Now we assign charges/volumes and labels
     tie_indices = []
     tie_charges = []
     tol = 1e-6
     approx_charges = charges.copy()
-    for point_idx, ((i, j, k), sites, fracs) in enumerate(
-        zip(unassigned_indices, site_assignments, site_fractions)
-    ):
+    for point_idx in range(num_unassigned):
+        i = unassigned_indices[point_idx, 0]
+        j = unassigned_indices[point_idx, 1]
+        k = unassigned_indices[point_idx, 2]
         charge = data[i, j, k]
+        sites = site_assignments[point_idx]
+        fracs = site_fractions[point_idx]
 
-        # track the best fraction
         best_frac = 0.0
         best_site = -1
         tie = False
-
-        for site, frac in zip(sites, fracs):
-            # stop if we have no fraction left
+        for m in range(max_fracs):
+            frac = fracs[m]
             if frac == 0.0:
                 break
-            # check if this is a larger fraction
+            site = sites[m]
             if frac > best_frac + tol:
                 best_frac = frac
                 best_site = site
@@ -213,55 +291,54 @@ def get_outside_partition_assignments(
             elif frac > best_frac - tol:
                 tie = True
 
-        # if there isn't a tie, we can go ahead and assign the label, charge, and
-        # volume. Otherwise, we will assign them later
         if not tie:
             labels[i, j, k] = best_site
             approx_charges[best_site] += charge
-            for site, frac in zip(sites, fracs):
+            for m in range(max_fracs):
+                frac = fracs[m]
                 if frac == 0.0:
                     break
-                # assign charge/volume
+                site = sites[m]
                 charges[site] += charge * frac
                 volumes[site] += frac
-
-        # if there is a tie, we need to note it for later
-        if tie:
+        else:
             tie_indices.append(point_idx)
             tie_charges.append(charge)
 
-    # to ensure consistent assignments for ties, we sort them by their charge value
-    # and assign highest to lowest
-
     sorted_indices = np.flip(np.argsort(np.array(tie_charges)))
     for sorted_idx in sorted_indices:
-        # get charge and corresponding unassigned point index
         charge = tie_charges[sorted_idx]
         point_idx = tie_indices[sorted_idx]
-        # get indices and possible sites/fracs before assigning
-        i, j, k = unassigned_indices[point_idx]
+        i = unassigned_indices[point_idx, 0]
+        j = unassigned_indices[point_idx, 1]
+        k = unassigned_indices[point_idx, 2]
         sites = site_assignments[point_idx]
         fracs = site_fractions[point_idx]
-        # assign charges for this point. We need to do this before approximating
-        # the best improvement
-        for site, frac in zip(sites, fracs):
+        for m in range(max_fracs):
+            frac = fracs[m]
             if frac == 0.0:
                 break
-            # assign charge/volume
+            site = sites[m]
             charges[site] += charge * frac
             volumes[site] += frac
-        # Assign to the basin where the added charge will most improve the approximate charge
-        best_improvement = -1.0
+
         best_frac = 0.0
-        best_site = -1
-        for site, frac in zip(sites, fracs):
+        for m in range(max_fracs):
+            frac = fracs[m]
             if frac == 0.0:
                 break
+            if frac > best_frac:
+                best_frac = frac
 
+        best_improvement = -1.0
+        best_site = -1
+        for m in range(max_fracs):
+            frac = fracs[m]
+            if frac == 0.0:
+                break
             if frac < best_frac - tol:
                 continue
-            # calculate the difference from the current charge before and
-            # after adding this point
+            site = sites[m]
             diff = approx_charges[site] - charges[site]
             before = abs(diff)
             after = abs(diff + charge)
@@ -278,20 +355,18 @@ def get_outside_partition_assignments(
 @njit(cache=True)
 def get_badelf_assignments(
     data: NDArray,
-    labels: NDArray,  # previous assignments
+    labels: NDArray,
     site_indices: NDArray,
     site_transforms: NDArray,
     plane_equations: NDArray,
     exclude_mask: NDArray,
     min_plane_dist: float,
-    lattice_matrix: NDArray,  # lattice matrix with row vectors
+    lattice_matrix: NDArray,
     sphere_transforms,
     transform_dists,
     transform_breaks,
     max_val,
 ):
-
-    # get assignments for voxels fully inside partitioning
     labels, charges, volumes = get_in_partition_assignments(
         data=data,
         labels=labels,
@@ -300,11 +375,10 @@ def get_badelf_assignments(
         plane_equations=plane_equations,
         exclude_mask=exclude_mask,
         min_plane_dist=min_plane_dist,
-        max_val=max_val,  # total possible regions with assigned charge/volume
+        max_val=max_val,
         lattice_matrix=lattice_matrix,
     )
 
-    # get assignments for voxels on or outside the partitioning
     labels, charges, volumes = get_outside_partition_assignments(
         data,
         labels,
@@ -318,3 +392,136 @@ def get_badelf_assignments(
     )
 
     return labels, charges, volumes
+
+
+@njit(cache=True)
+def get_elf_dimensionality_numba(
+    elf_data,
+    nna_mask,
+    feature_indices,
+    cutoff: float,
+) -> int:
+    """
+    Bounded (2, 2, 2) periodic 26-connected BFS seeded only from active NNA
+    feature points, avoiding allocating np.tile(mask, [2, 2, 2]) or running
+    scipy.ndimage.label on an 8x supercell.
+    """
+    nx, ny, nz = elf_data.shape
+    sx, sy, sz = nx * 2, ny * 2, nz * 2
+    sy_sz = sy * sz
+
+    # Collect active seed coordinates (modulo grid shape)
+    n_feat = feature_indices.shape[0]
+    active_seeds = np.empty((n_feat, 3), dtype=np.int32)
+    n_active = 0
+    for f in range(n_feat):
+        fx = feature_indices[f, 0]
+        fy = feature_indices[f, 1]
+        fz = feature_indices[f, 2]
+        if nna_mask[fx, fy, fz] and elf_data[fx, fy, fz] >= cutoff:
+            active_seeds[n_active, 0] = fx
+            active_seeds[n_active, 1] = fy
+            active_seeds[n_active, 2] = fz
+            n_active += 1
+
+    if n_active == 0:
+        return 0
+
+    # 8 periodic copies inside the 2x2x2 supercell
+    shifts = (
+        (0, 0, 0),
+        (nx, 0, 0),
+        (0, ny, 0),
+        (0, 0, nz),
+        (nx, ny, 0),
+        (nx, 0, nz),
+        (0, ny, nz),
+        (nx, ny, nz),
+    )
+    # 13 symmetric directions across the 8 copies
+    conn_a = (0, 0, 0, 0, 0, 0, 3, 3, 1, 0, 1, 2, 3)
+    conn_b = (1, 2, 3, 4, 5, 6, 1, 2, 2, 7, 6, 5, 4)
+
+    # Track component labels lazily only for visited supercell voxels
+    # Use int32 array (1/2 size of int64, 0 = unvisited)
+    comp = np.zeros((sx, sy, sz), dtype=np.int32)
+    # Worst-case queue size: number of active voxels in 1x cell * 8
+    max_q = 0
+    for i in range(nx):
+        for j in range(ny):
+            for k in range(nz):
+                if nna_mask[i, j, k] and elf_data[i, j, k] >= cutoff:
+                    max_q += 1
+    if max_q == 0:
+        return 0
+    queue = np.empty(max_q * 8, dtype=np.int64)
+
+    next_label = 1
+    for f in range(n_active):
+        fx = active_seeds[f, 0]
+        fy = active_seeds[f, 1]
+        fz = active_seeds[f, 2]
+        for s_idx in range(8):
+            ox = fx + shifts[s_idx][0]
+            oy = fy + shifts[s_idx][1]
+            oz = fz + shifts[s_idx][2]
+            if comp[ox, oy, oz] != 0:
+                continue
+            comp[ox, oy, oz] = next_label
+            head = 0
+            tail = 1
+            queue[0] = ox * sy_sz + oy * sz + oz
+            while head < tail:
+                flat = queue[head]
+                head += 1
+                cx = flat // sy_sz
+                rem = flat - cx * sy_sz
+                cy = rem // sz
+                cz = rem - cy * sz
+                x0 = cx - 1 if cx > 0 else 0
+                x1 = cx + 1 if cx + 1 < sx else sx - 1
+                y0 = cy - 1 if cy > 0 else 0
+                y1 = cy + 1 if cy + 1 < sy else sy - 1
+                z0 = cz - 1 if cz > 0 else 0
+                z1 = cz + 1 if cz + 1 < sz else sz - 1
+                for ni in range(x0, x1 + 1):
+                    mi = ni if ni < nx else ni - nx
+                    for nj in range(y0, y1 + 1):
+                        mj = nj if nj < ny else nj - ny
+                        for nk in range(z0, z1 + 1):
+                            if comp[ni, nj, nk] != 0:
+                                continue
+                            mk = nk if nk < nz else nk - nz
+                            if nna_mask[mi, mj, mk] and elf_data[mi, mj, mk] >= cutoff:
+                                comp[ni, nj, nk] = next_label
+                                queue[tail] = ni * sy_sz + nj * sz + nk
+                                tail += 1
+            next_label += 1
+
+    max_dim = 0
+    for f in range(n_active):
+        fx = active_seeds[f, 0]
+        fy = active_seeds[f, 1]
+        fz = active_seeds[f, 2]
+        connections_num = 0
+        for c_idx in range(13):
+            a = conn_a[c_idx]
+            b = conn_b[c_idx]
+            la = comp[fx + shifts[a][0], fy + shifts[a][1], fz + shifts[a][2]]
+            lb = comp[fx + shifts[b][0], fy + shifts[b][1], fz + shifts[b][2]]
+            if la == lb:
+                connections_num += 1
+        if connections_num == 0:
+            d = 0
+        elif connections_num == 1:
+            d = 1
+        elif 1 < connections_num <= 4:
+            d = 2
+        elif 5 < connections_num <= 13:
+            d = 3
+        else:
+            d = 2
+        if d > max_dim:
+            max_dim = d
+
+    return max_dim

@@ -294,18 +294,3 @@ class BaderWorker(qc.QObject):
 
         # success
         self.finished.emit(bader)
-
-    # def add_widget(self):
-    #     # add set isosurface test
-    #     min_val = self.main.bader_plotter.min_val
-    #     max_val = self.main.bader_plotter.max_val
-    #     print(min_val)
-    #     print(max_val)
-    #     current_val = self.main.bader_plotter._iso_val
-    #     iso_value = qw.QDoubleSpinBox()
-    #     iso_value.plot_prop = "iso_val"
-    #     iso_value.setRange(min_val, max_val)
-    #     iso_value.setSingleStep(0.1)     # increment step
-    #     iso_value.setValue(current_val)         # default value
-    #     iso_value.valueChanged.connect(self.main.set_property)
-    #     self.layout.addWidget(iso_value)

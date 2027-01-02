@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 
-import matplotlib.pyplot as plt
 from qtpy import QtWidgets as qw
 from qtpy.QtCore import Qt
 
+from baderkit.plotting.base.defaults import COLORMAPS
 from baderkit.ui.gui.widgets import ColorPicker, DoubleSpinBox
 
 
@@ -47,13 +47,9 @@ class SurfaceTab(qw.QWidget):
         )
         shared_layout.addRow("Isosurface Value", self.iso_value)
 
-        # Add widget to indicate range (updated later)
-        self.iso_range = qw.QLabel("")
-        shared_layout.addRow("", self.iso_range)
-
         # add colormap widget
         colormap = qw.QComboBox()
-        for color in plt.colormaps():
+        for color in COLORMAPS:
             colormap.addItem(color)
         colormap.setCurrentText("viridis")
         colormap.plot_prop = "colormap"

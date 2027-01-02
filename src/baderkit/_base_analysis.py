@@ -272,6 +272,9 @@ class BaseAnalysis(ABC):
     def vacuum_tol(self, value: float | bool):
         self._vacuum_tol = value
         self._vacuum_mask = None
+        self._num_vacuum = None
+        self._vacuum_charge = None
+        self._vacuum_volume = None
 
     ###########################################################################
     # Calculated Properties
@@ -300,8 +303,10 @@ class BaseAnalysis(ABC):
 
         """
         if self._vacuum_charge is None:
+            from baderkit.global_numba.basic import masked_sum
+
             self._vacuum_charge = (
-                self.charge_grid.total[self.vacuum_mask].sum()
+                masked_sum(self.charge_grid.total, self.vacuum_mask)
                 / self.charge_grid.ngridpts
             )
         return round(self._vacuum_charge, 10)
@@ -707,7 +712,7 @@ class BaseAnalysis(ABC):
             A JSON string representation of the BadELF results.
 
         """
-        return json.dumps(self.to_dict(serializable=True))
+        return json.dumps(self.to_dict(serializable=True, **kwargs))
 
     def write_json(self, filepath: Path | str, **kwargs) -> None:
         """
@@ -787,6 +792,7 @@ class BaseAnalysis(ABC):
             structure=self.structure,
             data={"total": data_array_copy},
             data_type=data_type,
+            sig_figs=grid.sig_figs,
         )
 
         # write file
@@ -812,5 +818,5 @@ class BaseAnalysis(ABC):
             return PlotterClass(self, **kwargs)
 
         raise NotImplementedError(
-            "No Plotter has been implemented for the {self.__class__.__name__} class"
+            f"No Plotter has been implemented for the {self.__class__.__name__} class"
         )

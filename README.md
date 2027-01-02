@@ -17,7 +17,12 @@
 
 ## About
 
-BaderKit is a python implementation of Bader's Atomic Theory of Atoms in Molecules. It is largely based on the algorithms of [Henkelman et. al.](https://theory.cm.utexas.edu/henkelman/code/bader/) at UT Austin. The app is maintained by the [Warren Lab](https://materials-lab.io/) at UNC Chapel Hill. For information on installation and use, see the [docs](https://sweav02.github.io/baderkit/)
+BaderKit is a python implementation of Bader's Atomic Theory of Atoms in Molecules. It is largely based on the algorithms of [Henkelman et. al.](https://theory.cm.utexas.edu/henkelman/code/bader/) at UT Austin. The app is maintained by the [Warren Lab](https://materials-lab.io/) at UNC Chapel Hill. For information on installation and use, see the [docs](https://sweav02.github.io/baderkit/).
+
+## Desktop App & Optional DFT Automation
+
+- **BaderKit Studio GUI:** Lightweight VESTA-style multi-tab desktop workspace with a single shared WebGL2 renderer, memory-bounded LRU disk spilling, saveable `.bkit` sessions, and full Python API access. Available both as standalone installers (Windows `.exe`/`.msi`, Linux `.deb`/`.AppImage`, and secondary macOS `.dmg` — currently unsigned) and via `pip install "baderkit[gui]" && baderkit gui`.
+- **Optional Materials Project + QE/GPAW workflow:** Fetch structures by MP-ID/formula, auto-install Quantum ESPRESSO (SSSP Efficiency + PAW all-electron core density) or GPAW into `~/.baderkit/envs/`, and automatically pipe results into BaderKit (integrating reported charges from the smooth pseudo density per Henkelman's recommendation).
 
 ## Contributing
 

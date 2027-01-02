@@ -5,22 +5,15 @@ import multiprocessing as mp
 import sys
 from abc import ABC
 from itertools import product
-from multiprocessing import Process, Queue
+from multiprocessing import Queue
 from pathlib import Path
 
 import numpy as np
 import pyvista as pv
 import vtk
 from numpy.typing import NDArray
-from pyvistaqt import BackgroundPlotter, QtInteractor
 
 from baderkit.toolkit.structure import Structure
-
-# BUG-FIX We use multiprocessing to export html because on linux/mac an error
-# will throw if this is not done as a main process. We also force fork as our
-# start method to avoid pickling issues.
-if sys.platform != "win32":
-    mp.set_start_method("fork", force=True)
 
 
 def _export_html(queue: Queue, plotter: pv.Plotter):
@@ -586,11 +579,15 @@ class VtkPlotter(ABC):
         if self.plotter is not None:
             return self.plotter
         if self.qt_plotter:
+            from pyvistaqt import QtInteractor
+
             assert self.qt_frame is not None, "A frame must be set to use qt"
             plotter = QtInteractor(self.qt_frame)
         elif self.off_screen:
             plotter = pv.Plotter(off_screen=True)
         else:
+            from pyvistaqt import BackgroundPlotter
+
             plotter = BackgroundPlotter()
         # add light
         plotter.add_light(self._light)
@@ -717,8 +714,9 @@ class VtkPlotter(ABC):
         # BUG-FIX: On Linux and maybe MacOS, pyvista's export_html must be run
         # as a main process. To do this within our streamlit apps, we use python's
         # multiprocess to run the process as is done in [stpyvista](https://github.com/edsaac/stpyvista/blob/main/src/stpyvista/trame_backend.py)
-        queue = Queue(maxsize=1)
-        process = Process(target=_export_html, args=(queue, self.plotter))
+        ctx = mp.get_context("fork")
+        queue = ctx.Queue(maxsize=1)
+        process = ctx.Process(target=_export_html, args=(queue, self.plotter))
         process.start()
         html_plotter = queue.get().read()
         process.join()
@@ -826,3 +824,40 @@ class VtkPlotter(ABC):
             else:
                 size[1] = round(size[1] / resize_ratio)
             ren_win.SetSize(size)
+
+    def to_scene_state(self):
+        """Serialize core lighting and camera settings to a backend-agnostic SceneState."""
+        from baderkit.plotting.scene.state import (
+            CameraState,
+            LightState,
+            SceneState,
+        )
+
+        hkl = tuple(int(x) for x in getattr(self, "_camera_hkl", (1, 0, 0)))
+        bg = (
+            self._background_color
+            if isinstance(self._background_color, str)
+            else pv.Color(self._background_color).hex_rgb
+        )
+        lc = (
+            self._light_color.hex_rgb
+            if hasattr(self._light_color, "hex_rgb")
+            else str(self._light_color)
+        )
+        return SceneState(
+            camera=CameraState(
+                hkl=hkl,
+                rotation=float(getattr(self, "_camera_rotation", 0.0)),
+                distance=float(getattr(self, "_camera_distance", 12.0)),
+                parallel_projection=bool(self._parallel_projection),
+            ),
+            lighting=LightState(
+                color=lc,
+                intensity=float(self._light_intensity),
+                pbr=bool(self._pbr),
+                background_color=bg,
+                show_lattice=bool(self._show_lattice),
+                lattice_thickness=float(self._lattice_thickness),
+                show_axes=bool(self._show_axes),
+            ),
+        )

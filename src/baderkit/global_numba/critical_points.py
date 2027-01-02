@@ -6,11 +6,11 @@ from numpy.typing import NDArray
 
 from baderkit.global_numba.basic import (
     get_norm,
-    merge_frac_coords_weighted,
     wrap_point,
     wrap_point_w_shift,
 )
 from baderkit.global_numba.interpolation import (
+    interp_spline,
     spline_grad_and_hess,
 )
 from baderkit.global_numba.transforms import (
@@ -227,25 +227,6 @@ def find_potential_saddle_points(
 ###############################################################################
 
 
-@njit(cache=True)
-def classify_critical_point(H):
-    eigvals = np.linalg.eigvalsh(H)
-
-    n_pos = np.sum(eigvals > 0.0)
-    n_neg = np.sum(eigvals < 0.0)
-
-    if n_pos == 3:
-        return 0  # minimum
-    if n_neg == 3:
-        return 3  # maximum
-    if n_pos == 2 and n_neg == 1:
-        return 1  # index-1 saddle
-    if n_pos == 1 and n_neg == 2:
-        return 2  # index-2 saddle
-
-    return -1
-
-
 @njit(cache=True, inline="always")
 def compute_signature(evals, eig_rel_tol):
 
@@ -306,174 +287,6 @@ def is_ongrid_saddle(
     return True
 
 
-@njit(fastmath=True, cache=True)
-def is_ongrid_newton_crit(
-    coord,
-    data,
-    r_voxel_cart2,
-    inv_G,
-    H_frac_to_cart,
-):
-    """
-    Newton-step critical point classification with degeneracy handling.
-
-    Returns:
-        -1 : reject
-         0 : minimum
-         1 : index-1 saddle
-         2 : index-2 saddle
-         3 : maximum
-
-        10 : rank-1 valley  (1 positive, 2 ~0)
-        11 : rank-1 ridge   (1 negative, 2 ~0)
-
-        20 : rank-2 degenerate min-like (2 positive, 1 ~0)
-        21 : rank-2 degenerate saddle   (1 pos, 1 neg, 1 ~0)
-        22 : rank-2 degenerate max-like (2 negative, 1 ~0)
-
-        30 : rank-0 flat
-    """
-    nx, ny, nz = data.shape
-    eps = 1e-12
-
-    i, j, k = coord
-    i = int(i)
-    j = int(j)
-    k = int(k)
-
-    # -----------------------------
-    # Pull 3x3x3 neighborhood
-    # -----------------------------
-    n = np.empty((3, 3, 3), dtype=data.dtype)
-    for di in range(-1, 2):
-        ii = (i + di) % nx
-        for dj in range(-1, 2):
-            jj = (j + dj) % ny
-            for dk in range(-1, 2):
-                kk = (k + dk) % nz
-                n[di + 1, dj + 1, dk + 1] = data[ii, jj, kk]
-
-    f0 = n[1, 1, 1]
-
-    # -----------------------------
-    # Gradient (fractional)
-    # -----------------------------
-    gi = 0.5 * (n[2, 1, 1] - n[0, 1, 1])
-    gj = 0.5 * (n[1, 2, 1] - n[1, 0, 1])
-    gk = 0.5 * (n[1, 1, 2] - n[1, 1, 0])
-
-    # -----------------------------
-    # Hessian (fractional)
-    # -----------------------------
-    Hxx = n[2, 1, 1] - 2.0 * f0 + n[0, 1, 1]
-    Hyy = n[1, 2, 1] - 2.0 * f0 + n[1, 0, 1]
-    Hzz = n[1, 1, 2] - 2.0 * f0 + n[1, 1, 0]
-
-    Hxy = 0.25 * (n[2, 2, 1] - n[2, 0, 1] - n[0, 2, 1] + n[0, 0, 1])
-    Hxz = 0.25 * (n[2, 1, 2] - n[2, 1, 0] - n[0, 1, 2] + n[0, 1, 0])
-    Hyz = 0.25 * (n[1, 2, 2] - n[1, 2, 0] - n[1, 0, 2] + n[1, 0, 0])
-
-    # -----------------------------
-    # Scale-aware tolerance
-    # -----------------------------
-    scale = abs(Hxx) + abs(Hyy) + abs(Hzz) + 2.0 * (abs(Hxy) + abs(Hxz) + abs(Hyz))
-    tol = 1e-6 * scale + 1e-12
-
-    # -----------------------------
-    # Determinant (degeneracy hint)
-    # -----------------------------
-    det = (
-        Hxx * (Hyy * Hzz - Hyz * Hyz)
-        - Hxy * (Hxy * Hzz - Hyz * Hxz)
-        + Hxz * (Hxy * Hyz - Hyy * Hxz)
-    )
-
-    degenerate = abs(det) < tol
-
-    # -----------------------------
-    # LDLᵀ decomposition (inertia)
-    # -----------------------------
-    morse = 0
-    zero_dirs = 0
-
-    # D1
-    D1 = Hxx
-    if abs(D1) < tol:
-        zero_dirs += 1
-    elif D1 < 0.0:
-        morse += 1
-    D1 = D1 if abs(D1) > eps else eps
-
-    L21 = Hxy / D1
-    L31 = Hxz / D1
-
-    # D2
-    D2 = Hyy - L21 * Hxy
-    if abs(D2) < tol:
-        zero_dirs += 1
-    elif D2 < 0.0:
-        morse += 1
-    D2 = D2 if abs(D2) > eps else eps
-
-    L32 = (Hyz - L31 * Hxy) / D2
-
-    # D3
-    D3 = Hzz - L31 * Hxz - L32 * (Hyz - L31 * Hxy)
-    if abs(D3) < tol:
-        zero_dirs += 1
-    elif D3 < 0.0:
-        morse += 1
-
-    rank = 3 - zero_dirs
-
-    # -----------------------------
-    # Degeneracy classification
-    # -----------------------------
-    if rank == 0:
-        return 30  # completely flat
-
-    if rank == 1:
-        # one curvature direction
-        if morse == 0:
-            return 10  # valley (positive curvature)
-        else:
-            return 11  # ridge (negative curvature)
-
-    if rank == 2:
-        # one flat direction
-        if morse == 0:
-            return 20  # degenerate minimum-like
-        elif morse == 1:
-            return 21  # degenerate saddle
-        else:
-            return 22  # degenerate maximum-like
-
-    # -----------------------------
-    # Full-rank case: Newton step
-    # -----------------------------
-    if not degenerate:
-        inv_det = 1.0 / det
-
-        iHxx = (Hyy * Hzz - Hyz * Hyz) * inv_det
-        iHyy = (Hxx * Hzz - Hxz * Hxz) * inv_det
-        iHzz = (Hxx * Hyy - Hxy * Hxy) * inv_det
-        iHxy = -(Hxy * Hzz - Hxz * Hyz) * inv_det
-        iHxz = (Hxy * Hyz - Hyy * Hxz) * inv_det
-        iHyz = -(Hxx * Hyz - Hxy * Hxz) * inv_det
-
-        sx = -(iHxx * gi + iHxy * gj + iHxz * gk)
-        sy = -(iHxy * gi + iHyy * gj + iHyz * gk)
-        sz = -(iHxz * gi + iHyz * gj + iHzz * gk)
-
-        if abs(sx) > 1.5 or abs(sy) > 1.5 or abs(sz) > 1.5:
-            return -1
-
-    # -----------------------------
-    # Standard Morse classification
-    # -----------------------------
-    return morse
-
-
 ###############################################################################
 # Critical Finding Methods
 ###############################################################################
@@ -491,14 +304,18 @@ def get_extrema_saddle_connections(
     labels,
     images,
     max_val,
+    vacuum_label,
     use_minima,
 ):
 
     # iterate over transforms
     label = labels[i, j, k]
+    if label == vacuum_label:
+        return max_val, max_val, max_val, max_val
     image = images[i, j, k]
+    if image >= 27:
+        return max_val, max_val, max_val, max_val
     value = data[i, j, k]
-    im, jm, km = INT_TO_IMAGE[image]
 
     for trans in range(ALL_NEIGHBOR_TRANSFORMS.shape[0]):
         # get shifts
@@ -510,29 +327,30 @@ def get_extrema_saddle_connections(
         ii, jj, kk, ssi, ssj, ssk = wrap_point_w_shift(
             i + si, j + sj, k + sk, nx, ny, nz
         )
-        # skip points with a higher value
-        neigh_value = data[ii, jj, kk]
         neigh_label = labels[ii, jj, kk]
+        if neigh_label == vacuum_label:
+            continue
+        # skip points with a higher/lower value
+        neigh_value = data[ii, jj, kk]
         if use_minima:
             if neigh_value > value:
                 continue
-        elif not use_minima:
-            if neigh_value < value:
-                continue
         else:
-            if neigh_value == value and neigh_label > label:
+            if neigh_value < value:
                 continue
 
         # get the label and image of this neighbor
+        neigh_image = images[ii, jj, kk]
+        if neigh_image >= 27:
+            continue
 
         # update image to be relative to the current points transformation
-        if ssi == 0 and ssj == 0 and ssk == 0:
-            neigh_image = images[ii, jj, kk]
-        else:
-            neigh_image = images[ii, jj, kk]
+        if ssi != 0 or ssj != 0 or ssk != 0:
             si1 = INT_TO_IMAGE[neigh_image, 0] + ssi
             sj1 = INT_TO_IMAGE[neigh_image, 1] + ssj
             sk1 = INT_TO_IMAGE[neigh_image, 2] + ssk
+            if si1 < -1 or si1 > 1 or sj1 < -1 or sj1 > 1 or sk1 < -1 or sk1 > 1:
+                continue
             neigh_image = IMAGE_TO_INT[si1, sj1, sk1]
 
         # note if this point belongs to a different basin
@@ -544,33 +362,6 @@ def get_extrema_saddle_connections(
     return max_val, max_val, max_val, max_val
 
 
-@njit(cache=True)
-def get_single_point_saddles(
-    connection_values,
-    connection_indices,
-    initial_indices,
-    num_connections,
-    use_minima=False,
-):
-    if use_minima:
-        best_vals = np.full(num_connections, np.inf, dtype=np.float64)
-    else:
-        best_vals = np.full(num_connections, -np.inf, dtype=np.float64)
-    best_indices = initial_indices.copy()
-
-    for saddle_idx, (idx, connection_value) in enumerate(
-        zip(connection_indices, connection_values)
-    ):
-        if not use_minima and connection_value > best_vals[idx]:
-            best_vals[idx] = connection_value
-            best_indices[idx] = saddle_idx
-        elif use_minima and connection_value < best_vals[idx]:
-            best_vals[idx] = connection_value
-            best_indices[idx] = saddle_idx
-
-    return best_vals, best_indices
-
-
 @njit(cache=True, parallel=True)
 def get_saddle_connections(
     saddle_coords,
@@ -578,6 +369,7 @@ def get_saddle_connections(
     labels: NDArray[np.int64],
     images: NDArray[np.int64],
     use_minima,
+    vacuum_label: int = -1,
 ):
     nx, ny, nz = labels.shape
     # create an array to track connections between these points.
@@ -602,6 +394,7 @@ def get_saddle_connections(
             labels,
             images,
             max_val,
+            vacuum_label,
             use_minima,
         )
         saddle_connections[idx, 0] = lower
@@ -611,151 +404,37 @@ def get_saddle_connections(
     return saddle_connections
 
 
-@njit(cache=True, parallel=True)
-def get_canonical_saddle_connections(saddle_connections):
-    num_saddles = len(saddle_connections)
-
-    canon_saddles = np.empty((num_saddles, 3), dtype=np.int64)
-    for saddle_idx in prange(num_saddles):
-        ext1, ext2, image1, image2 = saddle_connections[saddle_idx]
-        if ext1 < ext2:
-            lower = ext1
-            upper = ext2
-            lower_shift = image1
-            upper_shift = image2
-        else:
-            lower = ext2
-            upper = ext1
-            lower_shift = image2
-            upper_shift = image1
-        lower_image = INT_TO_IMAGE[lower_shift]
-        upper_image = INT_TO_IMAGE[upper_shift]
-        mi, mj, mk = lower_image - upper_image
-        image = IMAGE_TO_INT[mi, mj, mk]
-        canon_saddles[saddle_idx, 0] = lower
-        canon_saddles[saddle_idx, 1] = upper
-        canon_saddles[saddle_idx, 2] = image
-
-    return canon_saddles
-
-
-@njit(parallel=True, cache=True)
-def get_saddles_from_basins(
-    labels: NDArray[np.int64],
-    images: NDArray[np.int64],
-    data: NDArray[np.float64],
-    edge_mask: NDArray[np.uint8],
-    use_minima: bool = False,
-):
-    nx, ny, nz = labels.shape
-
-    # get the points that may be saddles
-    saddle_coords = np.argwhere(edge_mask == 1)
-
-    # first we check each point on the edge mask and determine if they are
-    # potential saddles
-    saddle_mask = np.zeros(len(saddle_coords), dtype=np.bool)
-    for saddle_idx in prange(len(saddle_coords)):
-        i, j, k = saddle_coords[saddle_idx]
-
-        if is_ongrid_saddle(
-            data,
-            i,
-            j,
-            k,
-            nx,
-            ny,
-            nz,
-            edge_mask,
-            use_minima,
-        ):
-            saddle_mask[saddle_idx] = True
-
-    # Now we reduce to the possible saddle points
-    saddle_indices = np.where(saddle_mask)[0]
-    saddle_coords = saddle_coords[saddle_indices]
-
-    # get neighboring basins
-    saddle_connections = get_saddle_connections(
-        saddle_coords,
-        data,
-        labels=labels,
-        images=images,
-        use_minima=use_minima,
-    )
-
-    return saddle_coords, saddle_connections
-
-
-@njit(parallel=True, cache=True)
-def remove_false_saddles(
-    saddle_coords,
-    labels: NDArray[np.int64],
-    images: NDArray[np.int64],
-    data: NDArray[np.float64],
-    matrix,
-    use_minima: bool = False,
-):
-    nx, ny, nz = data.shape
-
-    if use_minima:
-        saddle_morses = np.array((1, 11, 21, 22), dtype=np.int64)
-    else:
-        saddle_morses = np.array((2, 10, 20, 21), dtype=np.int64)
-
-    # get connections before refining
-    saddle_connections = get_saddle_connections(
-        saddle_coords,
-        data,
-        labels=labels,
-        images=images,
-        use_minima=use_minima,
-    )
-    # remove any that fail
-    succeeded = np.where(saddle_connections[:, 0] != np.iinfo(np.int16).max)[0]
-    saddle_connections = saddle_connections[succeeded]
-
-    # try to refine for each type of saddle
-    refined_vox, successes, ctypes = refine_critical_points(
-        critical_coords=saddle_coords,
-        data=data,
-        matrix=matrix,
-        target_indices=saddle_morses,
-        max_change=1000,
-        max_iter=100,
-        grad_tol=0.001,
-        h=0.5,
-        eig_rel_tol=0.001,
-    )
-
-    # refine positions
-    refined_vox = refined_vox
-
-    return refined_vox, saddle_connections
-
-
 @njit(cache=True)
 def remove_adjacent_saddles(refined_vox, shape):
-    unions = np.arange(len(refined_vox))
-    # combine any that refined to be adjacent
-    rounded_frac = refined_vox / shape
-    for idx in range(len(unions)):
-        frac = rounded_frac[idx]
-        ext_vox = refined_vox[idx]
-        for neigh_idx in range(idx + 1, len(unions)):
-            neigh_frac = rounded_frac[neigh_idx]
-            wrapped = neigh_frac - np.round(neigh_frac - frac)
-            wrapped_vox = wrapped * shape
-            offset = wrapped_vox - ext_vox
-            if np.max(np.abs(offset)) < 1 + 1e-12:
+    n = len(refined_vox)
+    unions = np.arange(n)
+    sx = float(shape[0])
+    sy = float(shape[1])
+    sz = float(shape[2])
+    inv_sx = 1.0 / sx
+    inv_sy = 1.0 / sy
+    inv_sz = 1.0 / sz
+    limit = 1.0 + 1e-12
+    for idx in range(n):
+        f0 = refined_vox[idx, 0] * inv_sx
+        f1 = refined_vox[idx, 1] * inv_sy
+        f2 = refined_vox[idx, 2] * inv_sz
+        v0 = refined_vox[idx, 0]
+        v1 = refined_vox[idx, 1]
+        v2 = refined_vox[idx, 2]
+        for neigh_idx in range(idx + 1, n):
+            nf0 = refined_vox[neigh_idx, 0] * inv_sx
+            nf1 = refined_vox[neigh_idx, 1] * inv_sy
+            nf2 = refined_vox[neigh_idx, 2] * inv_sz
+            d0 = (nf0 - round(nf0 - f0)) * sx - v0
+            d1 = (nf1 - round(nf1 - f1)) * sy - v1
+            d2 = (nf2 - round(nf2 - f2)) * sz - v2
+            if abs(d0) < limit and abs(d1) < limit and abs(d2) < limit:
                 union(unions, idx, neigh_idx)
-    # reduce to roots
     roots = unions.copy()
-    for i in range(len(unions)):
+    for i in range(n):
         roots[i] = find_root(unions, i)
-    important = np.where(roots == np.arange(len(refined_vox)))[0]
-
-    return important
+    return np.flatnonzero(roots == np.arange(n))
 
 
 @njit(cache=True)
@@ -767,8 +446,13 @@ def get_saddle_saddle_connections(
 ):
     nx, ny, nz = edge_mask.shape
 
-    # get the number of possible edges
-    num_edges = len(np.where(np.isin(edge_mask, (1, 2, 6)))[0])
+    num_edges = 0
+    for i in range(nx):
+        for j in range(ny):
+            for k in range(nz):
+                ev = edge_mask[i, j, k]
+                if ev == 1 or ev == 2 or ev == 6:
+                    num_edges += 1
     num_edges += len(saddle1_coords) + len(saddle2_coords)
 
     # create an empty queue for storing which points are next
@@ -827,10 +511,15 @@ def get_saddle_saddle_connections(
                 mj1 = mj + ssj
                 mk1 = mk + ssk
 
+                if mi1 < -1 or mi1 > 1 or mj1 < -1 or mj1 > 1 or mk1 < -1 or mk1 > 1:
+                    continue
+
                 shift = IMAGE_TO_INT[mi1, mj1, mk1]
 
                 # if unlabeled, label immediately
                 if neigh_label == max_val:
+                    if next_end >= queue.shape[0]:
+                        continue
                     flood_labels[ii, jj, kk] = label
                     flood_images[ii, jj, kk] = shift
                     queue[next_end] = (ii, jj, kk)
@@ -846,10 +535,16 @@ def get_saddle_saddle_connections(
                 else:
                     # this point belongs to a different saddle
                     # get this points image
-                    ni, nj, nk = INT_TO_IMAGE[flood_images[ii, jj, kk]]
+                    nimg = flood_images[ii, jj, kk]
+                    if nimg >= 27:
+                        continue
+                    ni, nj, nk = INT_TO_IMAGE[nimg]
                     bi = mi1 - ni
                     bj = mj1 - nj
                     bk = mk1 - nk
+
+                    if bi < -1 or bi > 1 or bj < -1 or bj > 1 or bk < -1 or bk > 1:
+                        continue
 
                     # order from saddle1 to saddle2
                     if label > 0 and neigh_label < 0:
@@ -901,98 +596,14 @@ def clamp_step(dx, max_step):
 
 @njit(cache=True, fastmath=True, inline="always")
 def outside_voxel(coord, vmin, vmax):
-    return np.any(coord < vmin) or np.any(coord > vmax)
-
-
-@njit(cache=True, inline="always")
-def flat_aware_newton_step(
-    g,
-    H,
-    eig_rel_tol,
-):
-    evals, vecs = np.linalg.eigh(H)
-
-    tol = eig_rel_tol * np.max(np.abs(evals))
-
-    dx = np.zeros_like(g)
-
-    for i in range(3):
-        if abs(evals[i]) > tol:
-            dx += -(vecs[:, i] @ g) / evals[i] * vecs[:, i]
-
-    return dx
-
-
-@njit(cache=True, inline="always")
-def targeted_newton_step(
-    g,
-    H,
-    target_index,
-    eig_rel_tol,
-):
-    evals, vecs = np.linalg.eigh(H)
-
-    # ----------------------------------
-    # Scale-aware tolerance with floor
-    # ----------------------------------
-    max_eval = 0.0
-    for i in range(3):
-        v = abs(evals[i])
-        if v > max_eval:
-            max_eval = v
-
-    # Absolute floor for degeneracy
-    tol = max(eig_rel_tol * max_eval, 1e-12)
-
-    dx = np.zeros(3)
-    flat_dirs = 0
-
-    # ----------------------------------
-    # Build step in eigenbasis
-    # ----------------------------------
-    for i in range(3):
-
-        lam = evals[i]
-
-        vi0 = vecs[0, i]
-        vi1 = vecs[1, i]
-        vi2 = vecs[2, i]
-
-        # Project gradient onto eigenvector
-        gi = g[0] * vi0 + g[1] * vi1 + g[2] * vi2
-
-        # ----------------------------------
-        # Regularize eigenvalue (no skipping!)
-        # ----------------------------------
-        if abs(lam) < tol:
-            flat_dirs += 1
-
-            # Preserve direction but avoid singularity
-            if lam >= 0.0:
-                lam_eff = tol
-            else:
-                lam_eff = -tol
-        else:
-            lam_eff = lam
-
-        # ----------------------------------
-        # Enforce Morse signature
-        # ----------------------------------
-        if i < target_index:
-            lam_target = -abs(lam_eff)
-        else:
-            lam_target = abs(lam_eff)
-
-        # ----------------------------------
-        # Accumulate Newton step
-        # ----------------------------------
-        scale = -(gi / lam_target)
-
-        dx[0] += scale * vi0
-        dx[1] += scale * vi1
-        dx[2] += scale * vi2
-
-    return dx, flat_dirs, evals
+    return (
+        coord[0] < vmin[0]
+        or coord[1] < vmin[1]
+        or coord[2] < vmin[2]
+        or coord[0] > vmax[0]
+        or coord[1] > vmax[1]
+        or coord[2] > vmax[2]
+    )
 
 
 @njit(cache=True, inline="always")
@@ -1167,124 +778,6 @@ def newton_refine(
     return coord, converged, ctype
 
 
-@njit(cache=True, fastmath=True)
-def newton_refine_targeted(
-    coord,
-    data,
-    inv_G,
-    max_change,
-    max_iter,
-    grad_rel_tol,
-    h,
-    eig_rel_tol,
-    target_idx,
-):
-    nx, ny, nz = data.shape
-    max_step = 0.25 * min(nx, ny, nz)
-
-    coord = coord.astype(np.float64)
-
-    voxel_min = coord - max_change
-    voxel_max = coord + max_change
-
-    converged = False
-
-    for _ in range(max_iter):
-
-        # -----------------------------
-        # Gradient + Hessian
-        # -----------------------------
-        g, H = spline_grad_and_hess(coord, data, h)
-
-        gnorm = np.sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2])
-
-        # -----------------------------
-        # Newton step + spectrum (single eigensolve)
-        # -----------------------------
-        dx, flat_dirs, evals = targeted_newton_step(
-            g,
-            H,
-            target_idx,
-            eig_rel_tol,
-        )
-
-        # -----------------------------
-        # Curvature-scaled gradient tolerance
-        # -----------------------------
-        H_scale = np.max(np.abs(evals))
-        H_scale = max(H_scale, 1e-12)
-
-        grad_tol_scaled = grad_rel_tol * H_scale + 1e-14
-
-        # -----------------------------
-        # Gradient-based convergence
-        # -----------------------------
-        if gnorm < grad_tol_scaled:
-            converged = True
-            break
-
-        # -----------------------------
-        # Fully flat → require small gradient
-        # -----------------------------
-        if flat_dirs == 3:
-            if gnorm < grad_tol_scaled:
-                converged = True
-                break
-
-        # -----------------------------
-        # Clamp step
-        # -----------------------------
-        dx, ok = clamp_step(dx, max_step)
-        if not ok:
-            break
-
-        # -----------------------------
-        # Update
-        # -----------------------------
-        coord[0] += dx[0]
-        coord[1] += dx[1]
-        coord[2] += dx[2]
-
-        # -----------------------------
-        # Stay inside voxel window
-        # -----------------------------
-        if outside_voxel(coord, voxel_min, voxel_max):
-            break
-
-    # -----------------------------
-    # Final classification
-    # -----------------------------
-
-    morse, n_flat = compute_signature(evals, eig_rel_tol)
-
-    # -----------------------------
-    # Encode classification
-    # -----------------------------
-    rank = 3 - n_flat
-
-    if rank == 0:
-        ctype = 30
-
-    elif rank == 1:
-        if morse == 0:
-            ctype = 10  # valley
-        else:
-            ctype = 11  # ridge
-
-    elif rank == 2:
-        if morse == 0:
-            ctype = 20
-        elif morse == 1:
-            ctype = 21
-        else:
-            ctype = 22
-
-    else:
-        ctype = morse
-
-    return coord, converged, ctype
-
-
 @njit(parallel=True, cache=True)
 def refine_critical_points(
     critical_coords,
@@ -1343,211 +836,333 @@ def refine_critical_points(
 
 
 ###############################################################################
-# Parabolic Fitting
+# Curved 1D Morse Integral Path Tracing (RK2 in Voxel Space)
 ###############################################################################
 
 
-@njit(fastmath=True, cache=True)
-def refine_frac_extrema_parabolic(grid, frac_coords, lattice, use_minima=False):
-    """
-    Numerically stable refinement of a local maximum or minimum on a 3D periodic grid.
-    Fits a local quadratic and enforces correct curvature.
-
-    Parameters
-    ----------
-    grid : 3D ndarray
-        Periodic scalar field.
-    frac_coords : tuple of float
-        Fractional coordinates (fx, fy, fz) in [0, 1).
-    lattice : ndarray, shape (3, 3)
-        Lattice vectors as rows.
-    use_minima : bool
-        If True, refine a minimum instead of a maximum.
-
-    Returns
-    -------
-    refined_frac : ndarray, shape (3,)
-        Refined fractional coordinates (wrapped to [0, 1)).
-    refined_value : float
-        Interpolated value at the refined extremum.
-    """
-
-    # ------------------------------------------------------------------
-    # Treat minima as maxima of the negated field
-    # ------------------------------------------------------------------
-    sign = -1.0 if use_minima else 1.0
-
-    nx, ny, nz = grid.shape
-    fx, fy, fz = frac_coords
-
-    # --- Step 1: nearest grid point
-    ix = int(round(fx * nx)) % nx
-    iy = int(round(fy * ny)) % ny
-    iz = int(round(fz * nz)) % nz
-
-    # --- Step 2: extract 3×3×3 neighborhood (with sign applied)
-    region = np.empty((3, 3, 3), dtype=np.float64)
-    for dx in range(-1, 2):
-        for dy in range(-1, 2):
-            for dz in range(-1, 2):
-                region[dx + 1, dy + 1, dz + 1] = (
-                    sign * grid[(ix + dx) % nx, (iy + dy) % ny, (iz + dz) % nz]
-                )
-
-    # --- Step 3: design matrix
-    A = np.empty((27, 10), dtype=np.float64)
-    b = np.empty(27, dtype=np.float64)
-
-    inv_nx = 1.0 / nx
-    inv_ny = 1.0 / ny
-    inv_nz = 1.0 / nz
-
-    row = 0
-    for dx in range(-1, 2):
-        for dy in range(-1, 2):
-            for dz in range(-1, 2):
-                fxo = dx * inv_nx
-                fyo = dy * inv_ny
-                fzo = dz * inv_nz
-
-                ox = lattice[0, 0] * fxo + lattice[1, 0] * fyo + lattice[2, 0] * fzo
-                oy = lattice[0, 1] * fxo + lattice[1, 1] * fyo + lattice[2, 1] * fzo
-                oz = lattice[0, 2] * fxo + lattice[1, 2] * fyo + lattice[2, 2] * fzo
-
-                A[row, 0] = 1.0
-                A[row, 1] = ox
-                A[row, 2] = oy
-                A[row, 3] = oz
-                A[row, 4] = ox * ox
-                A[row, 5] = oy * oy
-                A[row, 6] = oz * oz
-                A[row, 7] = ox * oy
-                A[row, 8] = ox * oz
-                A[row, 9] = oy * oz
-
-                b[row] = region[dx + 1, dy + 1, dz + 1]
-                row += 1
-
-    # --- Step 4: regularized least squares
-    ATA = np.dot(A.T, A)
-    ATb = np.dot(A.T, b)
-    for i in range(10):
-        ATA[i, i] += 1e-10
-    coeffs = np.linalg.solve(ATA, ATb)
-
-    a0 = coeffs[0]
-    ax, ay, az = coeffs[1], coeffs[2], coeffs[3]
-    axx, ayy, azz = coeffs[4], coeffs[5], coeffs[6]
-    axy, axz, ayz = coeffs[7], coeffs[8], coeffs[9]
-
-    # --- Step 5: stationary point
-    M = np.empty((3, 3), dtype=np.float64)
-    M[0, 0] = 2.0 * axx
-    M[1, 1] = 2.0 * ayy
-    M[2, 2] = 2.0 * azz
-    M[0, 1] = M[1, 0] = axy
-    M[0, 2] = M[2, 0] = axz
-    M[1, 2] = M[2, 1] = ayz
-
-    grad = np.array([ax, ay, az])
-
-    # Enforce concave-down quadratic (since we're always maximizing internally)
-    trace_M = M[0, 0] + M[1, 1] + M[2, 2]
-    if trace_M > 0.0:
-        M *= -1.0
-        grad *= -1.0
-
-    # --- Step 6: solve for offset
-    try:
-        offset_cart = np.linalg.solve(M, -grad)
-    except:
-        offset_cart = np.zeros(3)
-
-    # --- Step 7: clamp offset
-    step_cart = np.sqrt(np.sum((lattice / np.array([[nx, ny, nz]])) ** 2, axis=1))
-    max_step = np.max(step_cart)
-    norm_offset = np.sqrt(np.sum(offset_cart**2))
-    if norm_offset > max_step:
-        offset_cart *= max_step / norm_offset
-
-    # --- Step 8: refined value (still sign-flipped)
-    x, y, z = offset_cart
-    refined_value_signed = (
-        a0
-        + ax * x
-        + ay * y
-        + az * z
-        + axx * x * x
-        + ayy * y * y
-        + azz * z * z
-        + axy * x * y
-        + axz * x * z
-        + ayz * y * z
-    )
-
-    # Fallback check (maximize in signed space)
-    region_max = np.max(region)
-    if refined_value_signed < region_max:
-        refined_value_signed = region_max
-        offset_cart[:] = 0.0
-
-    # --- Step 9: Cartesian → fractional
-    frac_offset = np.linalg.solve(lattice.T, offset_cart)
-    refined_frac = np.empty(3, dtype=np.float64)
-    refined_frac[0] = (fx + frac_offset[0]) % 1.0
-    refined_frac[1] = (fy + frac_offset[1]) % 1.0
-    refined_frac[2] = (fz + frac_offset[2]) % 1.0
-
-    # Convert value back to original sign
-    refined_value = sign * refined_value_signed
-
-    return refined_frac, refined_value
+@njit(cache=True, fastmath=True, inline="always")
+def _spline_grad(px, py, pz, data, h):
+    inv_2h = 1.0 / (2.0 * h)
+    gx = (
+        interp_spline(px + h, py, pz, data, False)
+        - interp_spline(px - h, py, pz, data, False)
+    ) * inv_2h
+    gy = (
+        interp_spline(px, py + h, pz, data, False)
+        - interp_spline(px, py - h, pz, data, False)
+    ) * inv_2h
+    gz = (
+        interp_spline(px, py, pz + h, data, False)
+        - interp_spline(px, py, pz - h, data, False)
+    ) * inv_2h
+    return gx, gy, gz
 
 
-@njit(parallel=True, cache=True)
-def refine_extrema_parabolic(
-    extrema_coords,
-    extrema_groups,
+@njit(cache=True, fastmath=True)
+def trace_gradient_path(
+    start_vox,
+    dir_x,
+    dir_y,
+    dir_z,
     data,
-    labels,
-    lattice,
-    use_minima=False,
+    extrema_frac,
+    shape,
+    ascend,
+    h=0.25,
+    step_vox=0.15,
+    max_steps=400,
 ):
-    shape = np.array(data.shape, dtype=np.int64)
-    # for each group of extrema, we try and merge them into one. If the resulting
-    # point is not part of the group or does not have the maximum value of the
-    # group, we default to the highest point or lowest index in case of a tie.
-    # The parabolic refinement is then applied to the resulting point.
+    """
+    Integrate +/- grad(f)/||grad(f)|| from a saddle point along an initial unit
+    direction in continuous unwrapped voxel space using midpoint RK2.
+    Returns (path_frac, n_pts, target_ext_idx, shift_x, shift_y, shift_z).
+    """
+    nx, ny, nz = shape[0], shape[1], shape[2]
+    fx_scale = 1.0 / float(nx)
+    fy_scale = 1.0 / float(ny)
+    fz_scale = 1.0 / float(nz)
+    sign = 1.0 if ascend else -1.0
 
-    new_voxel_coords = np.empty_like(extrema_coords, dtype=np.uint16)
-    frac_coords = np.empty_like(extrema_coords, dtype=np.float64)
-    refined_values = np.empty(len(extrema_coords), dtype=np.float64)
-    for group_idx in prange(len(extrema_coords)):
-        group = extrema_groups[group_idx]
-        values = np.empty(len(group), dtype=np.float64)
-        for idx, (i, j, k) in enumerate(group):
-            values[idx] = data[i, j, k]
-        best_value = values.max()
-        group_frac = group / shape
-        # get average frac weighted by value
-        average_frac = merge_frac_coords_weighted(group_frac, values)
-        # get equivalent grid point
-        ai, aj, ak = np.round(average_frac * shape).astype(np.int64)
-        # check if this point is in the right basin and has the highest value
-        label = labels[ai, aj, ak]
-        value = data[ai, aj, ak]
-        if label != group_idx or value != best_value:
-            # default to current extrema representing this group
-            ai, aj, ak = extrema_coords[group_idx]
-            average_frac = extrema_coords[group_idx] / shape
-        new_voxel_coords[group_idx] = (ai, aj, ak)
+    path = np.empty((max_steps + 2, 3), dtype=np.float64)
+    px = start_vox[0]
+    py = start_vox[1]
+    pz = start_vox[2]
+    path[0, 0] = px * fx_scale
+    path[0, 1] = py * fy_scale
+    path[0, 2] = pz * fz_scale
 
-        refined_frac, new_value = refine_frac_extrema_parabolic(
-            data, average_frac, lattice
-        )
-        frac_coords[group_idx] = refined_frac
-        refined_values[group_idx] = new_value
-    # round and wrap coords
-    frac_coords = np.round(frac_coords, 6)
-    frac_coords %= 1
-    return new_voxel_coords, frac_coords, refined_values
+    # Kick off slightly along the saddle eigenvector
+    dnorm = np.sqrt(dir_x * dir_x + dir_y * dir_y + dir_z * dir_z)
+    if dnorm < 1e-12:
+        return path, 1, -1, 0, 0, 0
+    inv_d = 1.0 / dnorm
+    px += step_vox * dir_x * inv_d
+    py += step_vox * dir_y * inv_d
+    pz += step_vox * dir_z * inv_d
+
+    path[1, 0] = px * fx_scale
+    path[1, 1] = py * fy_scale
+    path[1, 2] = pz * fz_scale
+    n_pts = 2
+
+    prev_val = interp_spline(px, py, pz, data, False)
+    n_ext = extrema_frac.shape[0]
+    snap_d2 = 0.6 * 0.6
+
+    target_idx = -1
+    sh_x = 0
+    sh_y = 0
+    sh_z = 0
+
+    for _ in range(max_steps):
+        # Check proximity to any extremum (using minimum-image in voxel coords)
+        best_d2 = snap_d2
+        best_e = -1
+        bsx = bsy = bsz = 0
+        fpx = px * fx_scale
+        fpy = py * fy_scale
+        fpz = pz * fz_scale
+        for e in range(n_ext):
+            df0 = extrema_frac[e, 0] - fpx
+            df1 = extrema_frac[e, 1] - fpy
+            df2 = extrema_frac[e, 2] - fpz
+            s0 = -round(df0)
+            s1 = -round(df1)
+            s2 = -round(df2)
+            vx = (df0 + s0) * nx
+            vy = (df1 + s1) * ny
+            vz = (df2 + s2) * nz
+            d2 = vx * vx + vy * vy + vz * vz
+            if d2 < best_d2:
+                best_d2 = d2
+                best_e = e
+                bsx = int(s0)
+                bsy = int(s1)
+                bsz = int(s2)
+        if best_e >= 0:
+            target_idx = best_e
+            sh_x = bsx
+            sh_y = bsy
+            sh_z = bsz
+            path[n_pts - 1, 0] = extrema_frac[best_e, 0] + bsx
+            path[n_pts - 1, 1] = extrema_frac[best_e, 1] + bsy
+            path[n_pts - 1, 2] = extrema_frac[best_e, 2] + bsz
+            break
+
+        g1x, g1y, g1z = _spline_grad(px, py, pz, data, h)
+        g1x *= sign
+        g1y *= sign
+        g1z *= sign
+        n1 = np.sqrt(g1x * g1x + g1y * g1y + g1z * g1z)
+        if n1 < 1e-8:
+            break
+        inv_n1 = 1.0 / n1
+        k1x = g1x * inv_n1
+        k1y = g1y * inv_n1
+        k1z = g1z * inv_n1
+
+        mx = px + 0.5 * step_vox * k1x
+        my = py + 0.5 * step_vox * k1y
+        mz = pz + 0.5 * step_vox * k1z
+
+        g2x, g2y, g2z = _spline_grad(mx, my, mz, data, h)
+        g2x *= sign
+        g2y *= sign
+        g2z *= sign
+        n2 = np.sqrt(g2x * g2x + g2y * g2y + g2z * g2z)
+        if n2 < 1e-8:
+            npx = px + step_vox * k1x
+            npy = py + step_vox * k1y
+            npz = pz + step_vox * k1z
+        else:
+            inv_n2 = 1.0 / n2
+            npx = px + step_vox * g2x * inv_n2
+            npy = py + step_vox * g2y * inv_n2
+            npz = pz + step_vox * g2z * inv_n2
+
+        cur_val = interp_spline(npx, npy, npz, data, False)
+        if ascend and cur_val < prev_val - 1e-8:
+            break
+        if (not ascend) and cur_val > prev_val + 1e-8:
+            break
+
+        px, py, pz = npx, npy, npz
+        prev_val = cur_val
+        path[n_pts, 0] = px * fx_scale
+        path[n_pts, 1] = py * fy_scale
+        path[n_pts, 2] = pz * fz_scale
+        n_pts += 1
+
+    # If we stopped very near an extremum without snapping, snap to nearest within 1.5 vox
+    if target_idx < 0:
+        best_d2 = 1.5 * 1.5
+        fpx = px * fx_scale
+        fpy = py * fy_scale
+        fpz = pz * fz_scale
+        for e in range(n_ext):
+            df0 = extrema_frac[e, 0] - fpx
+            df1 = extrema_frac[e, 1] - fpy
+            df2 = extrema_frac[e, 2] - fpz
+            s0 = -round(df0)
+            s1 = -round(df1)
+            s2 = -round(df2)
+            vx = (df0 + s0) * nx
+            vy = (df1 + s1) * ny
+            vz = (df2 + s2) * nz
+            d2 = vx * vx + vy * vy + vz * vz
+            if d2 < best_d2:
+                best_d2 = d2
+                target_idx = e
+                sh_x = int(s0)
+                sh_y = int(s1)
+                sh_z = int(s2)
+        if target_idx >= 0 and n_pts < max_steps + 2:
+            path[n_pts, 0] = extrema_frac[target_idx, 0] + sh_x
+            path[n_pts, 1] = extrema_frac[target_idx, 1] + sh_y
+            path[n_pts, 2] = extrema_frac[target_idx, 2] + sh_z
+            n_pts += 1
+
+    return path, n_pts, target_idx, sh_x, sh_y, sh_z
+
+
+@njit(cache=True)
+def get_saddle_eigenvector(saddle_vox, data, ascend, h=0.25):
+    """
+    Return the unit eigenvector spanning the 1D Morse manifold at a saddle point:
+      - ascend=True  (2-saddle -> maxima): largest positive eigenvalue (vecs[:, 2])
+      - ascend=False (1-saddle -> minima): most negative eigenvalue (vecs[:, 0])
+    """
+    _, H = spline_grad_and_hess(saddle_vox, data, h)
+    _, vecs = np.linalg.eigh(H)
+    idx = 2 if ascend else 0
+    return vecs[0, idx], vecs[1, idx], vecs[2, idx]
+
+
+@njit(cache=True)
+def trace_saddle_saddle_path(
+    s1_coord,
+    s2_coord,
+    target_shift_int,
+    manifold_labels,
+    neighbor_transforms,
+    max_nodes=80000,
+):
+    """
+    Find a shortest periodic-image-aware voxel path from s1_coord (shift 0,0,0)
+    to s2_coord + INT_TO_IMAGE[target_shift_int] along manifold_labels in
+    {1, 2, 6} using a 27-bit uint32 shift bitmask per voxel.
+    Returns unwrapped fractional coords (n, 3), or empty (0, 3) if unreachable.
+    """
+    nx, ny, nz = manifold_labels.shape
+    total = nx * ny * nz
+    ny_nz = ny * nz
+
+    sx, sy, sz = int(s1_coord[0]), int(s1_coord[1]), int(s1_coord[2])
+    tx, ty, tz = int(s2_coord[0]), int(s2_coord[1]), int(s2_coord[2])
+    start_flat = sx * ny_nz + sy * nz + sz
+    target_flat = tx * ny_nz + ty * nz + tz
+    t_sh = int(target_shift_int)
+    if start_flat == target_flat and t_sh == 13:
+        out = np.empty((1, 3), dtype=np.float64)
+        out[0, 0] = sx / float(nx)
+        out[0, 1] = sy / float(ny)
+        out[0, 2] = sz / float(nz)
+        return out
+
+    visited_mask = np.zeros(total, dtype=np.uint32)
+    q_cap = max_nodes
+    q_flat = np.empty(q_cap, dtype=np.int32)
+    q_shift = np.empty(q_cap, dtype=np.uint8)
+    q_parent = np.full(q_cap, -1, dtype=np.int32)
+    q_dx = np.zeros(q_cap, dtype=np.int8)
+    q_dy = np.zeros(q_cap, dtype=np.int8)
+    q_dz = np.zeros(q_cap, dtype=np.int8)
+
+    q_flat[0] = start_flat
+    q_shift[0] = np.uint8(13)
+    visited_mask[start_flat] = np.uint32(1 << 13)
+    head = 0
+    tail = 1
+    found_node = -1
+
+    while head < tail:
+        cur_flat = q_flat[head]
+        cur_s = int(q_shift[head])
+        if cur_flat == target_flat and cur_s == t_sh:
+            found_node = head
+            break
+        ci = cur_flat // ny_nz
+        rem = cur_flat - ci * ny_nz
+        cj = rem // nz
+        ck = rem - cj * nz
+        mi = INT_TO_IMAGE[cur_s, 0]
+        mj = INT_TO_IMAGE[cur_s, 1]
+        mk = INT_TO_IMAGE[cur_s, 2]
+        for t in range(neighbor_transforms.shape[0]):
+            si = neighbor_transforms[t, 0]
+            sj = neighbor_transforms[t, 1]
+            sk = neighbor_transforms[t, 2]
+            ni, nj, nk, ssi, ssj, ssk = wrap_point_w_shift(
+                ci + si, cj + sj, ck + sk, nx, ny, nz
+            )
+            mi1 = mi + ssi
+            mj1 = mj + ssj
+            mk1 = mk + ssk
+            if mi1 < -1 or mi1 > 1 or mj1 < -1 or mj1 > 1 or mk1 < -1 or mk1 > 1:
+                continue
+            n_sh = int(IMAGE_TO_INT[mi1, mj1, mk1])
+            nflat = ni * ny_nz + nj * nz + nk
+            bit = np.uint32(1 << n_sh)
+            if (visited_mask[nflat] & bit) != 0:
+                continue
+            if not (nflat == target_flat and n_sh == t_sh):
+                ev = manifold_labels[ni, nj, nk]
+                if ev != 1 and ev != 2 and ev != 6:
+                    continue
+            if tail >= q_cap:
+                break
+            visited_mask[nflat] |= bit
+            q_flat[tail] = nflat
+            q_shift[tail] = np.uint8(n_sh)
+            q_parent[tail] = head
+            q_dx[tail] = si
+            q_dy[tail] = sj
+            q_dz[tail] = sk
+            tail += 1
+        head += 1
+
+    if found_node < 0:
+        return np.empty((0, 3), dtype=np.float64)
+
+    # Reconstruct path length
+    length = 1
+    cur = found_node
+    while q_parent[cur] >= 0:
+        cur = q_parent[cur]
+        length += 1
+
+    out = np.empty((length, 3), dtype=np.float64)
+    rev_dx = np.empty(length - 1, dtype=np.int8)
+    rev_dy = np.empty(length - 1, dtype=np.int8)
+    rev_dz = np.empty(length - 1, dtype=np.int8)
+    cur = found_node
+    for idx in range(length - 2, -1, -1):
+        rev_dx[idx] = q_dx[cur]
+        rev_dy[idx] = q_dy[cur]
+        rev_dz[idx] = q_dz[cur]
+        cur = q_parent[cur]
+
+    vx = float(sx)
+    vy = float(sy)
+    vz = float(sz)
+    out[0, 0] = vx / float(nx)
+    out[0, 1] = vy / float(ny)
+    out[0, 2] = vz / float(nz)
+    for idx in range(length - 1):
+        vx += float(rev_dx[idx])
+        vy += float(rev_dy[idx])
+        vz += float(rev_dz[idx])
+        out[idx + 1, 0] = vx / float(nx)
+        out[idx + 1, 1] = vy / float(ny)
+        out[idx + 1, 2] = vz / float(nz)
+    return out

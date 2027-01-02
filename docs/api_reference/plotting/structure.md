@@ -1,1 +1,1 @@
-::: src.baderkit.plotting.StructurePlotter
+::: src.baderkit.plotting.toolkit.structure.StructurePlotter

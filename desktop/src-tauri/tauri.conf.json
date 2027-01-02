@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BaderKit Studio",
+  "version": "0.11.0",
+  "identifier": "io.materials-lab.baderkit",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "BaderKit Studio",
+        "width": 1380,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 640
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:*; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi", "deb", "appimage", "dmg"],
+    "externalBin": ["binaries/baderkit-server"],
+    "fileAssociations": [
+      { "ext": ["bkit"], "name": "BaderKit Workspace", "role": "Editor" },
+      { "ext": ["cube"], "name": "Gaussian Cube Grid", "role": "Viewer" },
+      { "ext": ["xsf"], "name": "XCrySDen Grid", "role": "Viewer" }
+    ],
+    "linux": {
+      "deb": {
+        "section": "science"
+      }
+    },
+    "windows": {
+      "certificateThumbprint": null
+    }
+  }
+}

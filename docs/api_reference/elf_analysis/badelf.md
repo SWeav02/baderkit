@@ -1,1 +1,1 @@
-::: src.baderkit.elf_analysis.Badelf
+::: src.baderkit.elf_analysis.badelf.badelf.Badelf

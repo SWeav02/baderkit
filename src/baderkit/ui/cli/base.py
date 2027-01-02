@@ -12,7 +12,7 @@ import typer
 
 from baderkit.bader.methods import BaderMethod
 from baderkit.elf_analysis.badelf.methods import BadelfMethod
-from baderkit.global_numba.file_parsers import Format
+from baderkit.toolkit.formats import Format
 
 baderkit_app = typer.Typer(rich_markup_mode="markdown")
 
@@ -22,7 +22,21 @@ def base_command():
     """
     This is the base command that all baderkit commands stem from
     """
-    pass
+    if not logging.getLogger().handlers:
+        from rich.logging import RichHandler
+
+        logging.basicConfig(
+            format="%(message)s",
+            level=logging.INFO,
+            datefmt="%Y-%m-%d %H:%M:%S",
+            handlers=[
+                RichHandler(
+                    show_path=False,
+                    markup=True,
+                    rich_tracebacks=True,
+                )
+            ],
+        )
 
 
 @baderkit_app.command()
@@ -86,7 +100,8 @@ def bader(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BaderMethod = typer.Option(
@@ -213,7 +228,8 @@ def badelf(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BadelfMethod = typer.Option(
@@ -304,7 +320,8 @@ def label(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BaderMethod = typer.Option(
@@ -375,7 +392,8 @@ def overlap(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BaderMethod = typer.Option(
@@ -422,7 +440,8 @@ def radii(
     ),
     pseudopotential_file: list[Path] = typer.Option(
         None,
-        "--pseudopotentials" "-pp",
+        "--pseudopotentials",
+        "-pp",
         help="The path to pseudopotential files for calculating oxidation states. If None, the current directory will be searched for files with common pseudopotential names (POTCAR, .UPF, .xml). Multiple files can be specified by calling this parameter multiple times (e.g. -pp file1 -pp file2 etc.)",
     ),
     method: BaderMethod = typer.Option(
@@ -770,21 +789,119 @@ def convert(
 
 
 @baderkit_app.command()
-def gui():
+def gui(
+    port: int = typer.Option(8765, "--port", help="Local server port (0 for random)."),
+    no_browser: bool = typer.Option(
+        False, "--no-browser", help="Do not open the browser automatically."
+    ),
+    max_ram: float = typer.Option(
+        1536.0, "--max-ram", help="Soft RAM budget (MB) before spilling cold tabs."
+    ),
+    legacy_qt: bool = typer.Option(
+        False, "--legacy-qt", help="Launch the legacy PyQt5/PyVistaQt GUI."
+    ),
+):
     """
-    Launches the BaderKit GUI application
+    Launches the BaderKit Studio multi-tab GUI application.
     """
-    try:
-        import PyQt5
-        import pyvista
-        import pyvistaqt
-        import qtpy
-    except:
-        logging.warning(
-            r'Please run `pip install baderkit\[gui]` (or `pip install "baderkit\[gui]"` depending on the OS/shell).'
-        )
+    if legacy_qt:
+        try:
+            import PyQt5
+            import pyvista
+            import pyvistaqt
+            import qtpy
+        except ImportError:
+            logging.warning(
+                r"Please run `pip install baderkit\[legacy-gui]` to use the legacy Qt GUI."
+            )
+            return
+
+        from baderkit.ui.gui.main import run_app
+
+        run_app()
         return
 
-    from baderkit.ui.gui.main import run_app
+    from baderkit.ui.server import run_server
 
-    run_app()
+    run_server(
+        host="127.0.0.1",
+        port=port,
+        max_ram_mb=max_ram,
+        open_browser=not no_browser,
+    )
+
+
+dft_app = typer.Typer(help="Optional Materials Project & QE/GPAW DFT automation.")
+baderkit_app.add_typer(dft_app, name="dft")
+
+
+@dft_app.command("status")
+def dft_status():
+    """Show detected Quantum ESPRESSO, SSSP Efficiency, and GPAW installations."""
+    import json
+
+    from baderkit.dft import get_engine_status
+
+    typer.echo(json.dumps(get_engine_status(), indent=2))
+
+
+@dft_app.command("install")
+def dft_install(
+    engine: str = typer.Argument("qe", help="DFT engine to install: 'qe' or 'gpaw'."),
+):
+    """Auto-install QE (+ SSSP Efficiency) or GPAW into ~/.baderkit/envs/."""
+    from baderkit.dft import install_engine
+
+    def _cb(progress: float, msg: str):
+        typer.echo(f"[{int(progress * 100):3d}%] {msg}")
+
+    status = install_engine(engine=engine, progress_cb=_cb)
+    typer.echo(f"Installed {engine}: {status[engine]['installed']}")
+
+
+@dft_app.command("mp-search")
+def dft_mp_search(
+    query: str = typer.Argument(..., help="Formula, chemical system, or MP-ID."),
+    api_key: str = typer.Option(None, "--api-key", help="Materials Project API key."),
+    limit: int = typer.Option(10, "--limit", help="Maximum results."),
+):
+    """Search the Materials Project REST API v2."""
+    import json
+
+    from baderkit.dft import search_materials
+
+    typer.echo(
+        json.dumps(search_materials(query, api_key=api_key, limit=limit), indent=2)
+    )
+
+
+@dft_app.command("run")
+def dft_run(
+    material_id: str = typer.Argument(..., help="Materials Project ID (e.g. mp-149)."),
+    engine: str = typer.Option("qe", "--engine", help="'qe' or 'gpaw'."),
+    preset: str = typer.Option(
+        "efficiency", "--preset", help="'fast', 'efficiency', or 'accurate'."
+    ),
+    analysis: str = typer.Option(
+        "bader",
+        "--analysis",
+        help="'bader', 'badelf', 'elf_labeler', 'elf_radii', 'overlap'.",
+    ),
+    api_key: str = typer.Option(None, "--api-key", help="Materials Project API key."),
+    workdir: Path = typer.Option(None, "--workdir", help="Working directory."),
+):
+    """Run MP structure fetch -> QE/GPAW SCF (AE + pseudo + ELF) -> BaderKit analysis."""
+    from baderkit.dft import run_automated_analysis
+
+    res = run_automated_analysis(
+        material_id=material_id,
+        api_key=api_key,
+        engine=engine,
+        preset=preset,
+        analysis_type=analysis,
+        workdir=workdir,
+        progress_cb=lambda p, m: typer.echo(f"[{int(p * 100):3d}%] {m}"),
+    )
+    out = res.dft_result.workdir / f"{res.analysis_type}.json"
+    res.analysis.write_json(out)
+    typer.echo(f"Done! Results written to {out}")
