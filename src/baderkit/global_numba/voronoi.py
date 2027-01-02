@@ -268,6 +268,7 @@ def find_site_in_tol(
     chunked_coords,
     site_coords,
     tol,
+    shape=None,
 ):
     sx = site_coords[0]
     sy = site_coords[1]
@@ -280,6 +281,10 @@ def find_site_in_tol(
         dx = chunked_coords[j, 0] - sx
         dy = chunked_coords[j, 1] - sy
         dz = chunked_coords[j, 2] - sz
+        if shape is not None:
+            dx -= shape[0] * np.round(dx / shape[0])
+            dy -= shape[1] * np.round(dy / shape[1])
+            dz -= shape[2] * np.round(dz / shape[2])
         dist_sq = dx * dx + dy * dy + dz * dz
         if dist_sq < best_dist_sq:
             best_dist_sq = dist_sq
@@ -426,6 +431,7 @@ def get_canonical_bonds(
                 chunked_coords,
                 trans_site_coords,
                 tol,
+                shape,
             )
             if not in_tol:
                 n_failed += 1
@@ -512,6 +518,7 @@ def generate_symmetric_bonds(
                 chunked_coords=chunked_coords,
                 site_coords=test_trans_site_coord,
                 tol=tol,
+                shape=shape,
             )
             if not in_tol:
                 n_failed += 1
@@ -524,19 +531,24 @@ def generate_symmetric_bonds(
                 chunked_coords=chunked_coords,
                 site_coords=test_trans_neigh_coord,
                 tol=tol,
+                shape=shape,
             )
             if not in_tol:
                 n_failed += 1
 
             trans_site_coord = all_frac_coords[site_idx]
             trans_neigh_coord = all_frac_coords[neigh_idx] + neigh_image
-            plane_vector = (trans_neigh_coord - trans_site_coord) * frac
+            plane_vector = trans_neigh_coord - trans_site_coord
+            full_cart_vector = plane_vector @ frac2cart
+            dist = np.linalg.norm(full_cart_vector)
+            plane_vector *= frac
             cart_vector = plane_vector @ frac2cart
             radius = np.linalg.norm(cart_vector)
-            dist = radius
 
             plane_point = plane_vector + trans_site_coord
-            plane_vector = plane_vector / np.linalg.norm(plane_vector)
+            p_norm = np.linalg.norm(plane_vector)
+            if p_norm > 0.0:
+                plane_vector = plane_vector / p_norm
             all_bonds[bond_idx, 0] = site_idx
             all_bonds[bond_idx, 1] = neigh_idx
             all_bonds[bond_idx, 2] = radius

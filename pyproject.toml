@@ -148,4 +148,6 @@ profile = "black"
 # -----------------------------------------------------------------------------
 
 [tool.uv]
+environments = ["platform_python_implementation == 'CPython'"]
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
 no-build-package = ["numba"]
