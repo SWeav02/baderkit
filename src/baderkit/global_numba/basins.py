@@ -33,6 +33,7 @@ def get_best_neighbor(
     bni = i
     bnj = j
     bnk = k
+    n_trans = neighbor_transforms.shape[0]
     for t in range(n_trans):
         si = neighbor_transforms[t, 0]
         sj = neighbor_transforms[t, 1]

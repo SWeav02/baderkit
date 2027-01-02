@@ -78,6 +78,7 @@ def _find_binary(
     custom_install_dir: str | None = None,
 ) -> str | None:
     exe = f"{name}.exe" if os.name == "nt" else name
+    cand_names = (exe, name) if exe != name else (exe,)
     env_bin_dir = "Library/bin" if os.name == "nt" else "bin"
 
     if custom_path is None or custom_install_dir is None:
@@ -92,24 +93,29 @@ def _find_binary(
         if cp.is_file():
             if cp.name.lower() in (name.lower(), exe.lower()):
                 return str(cp)
-            sibling = cp.parent / exe
-            if sibling.is_file():
-                return str(sibling)
+            for cname in cand_names:
+                sibling = cp.parent / cname
+                if sibling.is_file():
+                    return str(sibling)
         elif cp.is_dir():
-            for cand in (cp / exe, cp / "bin" / exe, cp / "Library/bin" / exe):
-                if cand.is_file():
-                    return str(cand)
+            for base in (cp, cp / "bin", cp / "Library/bin"):
+                for cname in cand_names:
+                    cand = base / cname
+                    if cand.is_file():
+                        return str(cand)
 
     if custom_install_dir:
         cid = Path(custom_install_dir).expanduser()
-        for cand in (
-            cid / "bin" / exe,
-            cid / "Library/bin" / exe,
-            cid / env_name / "bin" / exe,
-            cid / env_name / "Library/bin" / exe,
+        for base in (
+            cid / "bin",
+            cid / "Library/bin",
+            cid / env_name / "bin",
+            cid / env_name / "Library/bin",
         ):
-            if cand.is_file():
-                return str(cand)
+            for cname in cand_names:
+                cand = base / cname
+                if cand.is_file():
+                    return str(cand)
 
     managed = get_envs_dir() / env_name / env_bin_dir / exe
     if managed.is_file():
