@@ -3,9 +3,13 @@
 _LAZY_IMPORTS = {
     "BaderPlotter": (".bader", "BaderPlotter"),
     "BadelfPlotter": (".elf_analysis", "BadelfPlotter"),
+    "BasinOverlapPlotter": (".elf_analysis", "BasinOverlapPlotter"),
+    "CriticalPointsPlotter": (".critical_points", "CriticalPointsPlotter"),
     "ElfLabelerPlotter": (".elf_analysis", "ElfLabelerPlotter"),
+    "ElfRadiiPlotter": (".elf_analysis", "ElfRadiiPlotter"),
     "GridPlotter": (".toolkit", "GridPlotter"),
     "StructurePlotter": (".toolkit", "StructurePlotter"),
+    "SceneState": (".scene", "SceneState"),
 }
 
 __all__ = list(_LAZY_IMPORTS)

@@ -1,1 +1,1 @@
-::: src.baderkit.plotting.BaderPlotter
+::: src.baderkit.plotting.bader.bader.BaderPlotter

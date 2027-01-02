@@ -1,1 +1,1 @@
-::: src.baderkit.elf_analysis.ElfRadii
+::: src.baderkit.elf_analysis.elf_radii.elf_radii.ElfRadii

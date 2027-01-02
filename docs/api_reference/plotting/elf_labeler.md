@@ -1,1 +1,1 @@
-::: src.baderkit.plotting.ElfLabelerPlotter
+::: src.baderkit.plotting.elf_analysis.elf_labeler.ElfLabelerPlotter

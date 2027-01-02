@@ -33,19 +33,26 @@ def get_best_neighbor(
     bni = i
     bnj = j
     bnk = k
-    interior = (1 <= i < nx - 1) and (1 <= j < ny - 1) and (1 <= k < nz - 1)
-    n_trans = neighbor_transforms.shape[0]
     for t in range(n_trans):
         si = neighbor_transforms[t, 0]
         sj = neighbor_transforms[t, 1]
         sk = neighbor_transforms[t, 2]
         dist = neighbor_dists[t]
-        if interior:
-            ii = i + si
-            jj = j + sj
-            kk = k + sk
-        else:
-            ii, jj, kk = wrap_point(i + si, j + sj, k + sk, nx, ny, nz)
+        ii = i + si
+        while ii < 0:
+            ii += nx
+        while ii >= nx:
+            ii -= nx
+        jj = j + sj
+        while jj < 0:
+            jj += ny
+        while jj >= ny:
+            jj -= ny
+        kk = k + sk
+        while kk < 0:
+            kk += nz
+        while kk >= nz:
+            kk -= nz
         if use_minima:
             diff = (base - data[ii, jj, kk]) / dist
         else:
@@ -75,22 +82,36 @@ def get_best_neighbor_with_shift(
     bnj = j
     bnk = k
     bsi = bsj = bsk = 0
-    interior = (1 <= i < nx - 1) and (1 <= j < ny - 1) and (1 <= k < nz - 1)
     n_trans = neighbor_transforms.shape[0]
     for t in range(n_trans):
         si = neighbor_transforms[t, 0]
         sj = neighbor_transforms[t, 1]
         sk = neighbor_transforms[t, 2]
         dist = neighbor_dists[t]
-        if interior:
-            ii = i + si
-            jj = j + sj
-            kk = k + sk
-            sii = sjj = skk = 0
-        else:
-            ii, jj, kk, sii, sjj, skk = wrap_point_w_shift(
-                i + si, j + sj, k + sk, nx, ny, nz
-            )
+        ii = i + si
+        sii = 0
+        while ii < 0:
+            ii += nx
+            sii -= 1
+        while ii >= nx:
+            ii -= nx
+            sii += 1
+        jj = j + sj
+        sjj = 0
+        while jj < 0:
+            jj += ny
+            sjj -= 1
+        while jj >= ny:
+            jj -= ny
+            sjj += 1
+        kk = k + sk
+        skk = 0
+        while kk < 0:
+            kk += nz
+            skk -= 1
+        while kk >= nz:
+            kk -= nz
+            skk += 1
         if use_minima:
             diff = (base - data[ii, jj, kk]) / dist
         else:
@@ -122,22 +143,36 @@ def get_best_non_vac_neighbor_with_shift(
     bnj = j
     bnk = k
     bsi = bsj = bsk = 0
-    interior = (1 <= i < nx - 1) and (1 <= j < ny - 1) and (1 <= k < nz - 1)
     n_trans = neighbor_transforms.shape[0]
     for t in range(n_trans):
         si = neighbor_transforms[t, 0]
         sj = neighbor_transforms[t, 1]
         sk = neighbor_transforms[t, 2]
         dist = neighbor_dists[t]
-        if interior:
-            ii = i + si
-            jj = j + sj
-            kk = k + sk
-            sii = sjj = skk = 0
-        else:
-            ii, jj, kk, sii, sjj, skk = wrap_point_w_shift(
-                i + si, j + sj, k + sk, nx, ny, nz
-            )
+        ii = i + si
+        sii = 0
+        while ii < 0:
+            ii += nx
+            sii -= 1
+        while ii >= nx:
+            ii -= nx
+            sii += 1
+        jj = j + sj
+        sjj = 0
+        while jj < 0:
+            jj += ny
+            sjj -= 1
+        while jj >= ny:
+            jj -= ny
+            sjj += 1
+        kk = k + sk
+        skk = 0
+        while kk < 0:
+            kk += nz
+            skk -= 1
+        while kk >= nz:
+            kk -= nz
+            skk += 1
         if vacuum_mask[ii, jj, kk]:
             continue
         if use_minima:
@@ -246,17 +281,29 @@ def get_edges_w_images(
     # create 3D array to store edges
     edges = np.zeros_like(labeled_array, dtype=np.bool_)
 
+    max_step = 1
+    for t in range(neighbor_transforms.shape[0]):
+        ax = abs(neighbor_transforms[t, 0])
+        ay = abs(neighbor_transforms[t, 1])
+        az = abs(neighbor_transforms[t, 2])
+        if ax > max_step:
+            max_step = ax
+        if ay > max_step:
+            max_step = ay
+        if az > max_step:
+            max_step = az
+
     for i in prange(nx):
-        interior_i = 1 <= i < nx - 1
+        interior_i = max_step <= i < nx - max_step
         for j in range(ny):
-            interior_ij = interior_i and (1 <= j < ny - 1)
+            interior_ij = interior_i and (max_step <= j < ny - max_step)
             for k in range(nz):
                 label = labeled_array[i, j, k]
                 if label == vacuum_label:
                     continue
 
                 image = images[i, j, k]
-                interior = interior_ij and (1 <= k < nz - 1)
+                interior = interior_ij and (max_step <= k < nz - max_step)
                 for si, sj, sk in neighbor_transforms:
                     if interior:
                         ii = i + si
@@ -275,6 +322,9 @@ def get_edges_w_images(
                         break
 
                     neigh_image = images[ii, jj, kk]
+                    if neigh_image >= 27:
+                        edges[i, j, k] = True
+                        break
                     if ssi == 0 and ssj == 0 and ssk == 0:
                         if neigh_image != image:
                             edges[i, j, k] = True
@@ -283,7 +333,15 @@ def get_edges_w_images(
                         si1 = INT_TO_IMAGE[neigh_image, 0] + ssi
                         sj1 = INT_TO_IMAGE[neigh_image, 1] + ssj
                         sk1 = INT_TO_IMAGE[neigh_image, 2] + ssk
-                        if IMAGE_TO_INT[si1, sj1, sk1] != image:
+                        if (
+                            si1 < -1
+                            or si1 > 1
+                            or sj1 < -1
+                            or sj1 > 1
+                            or sk1 < -1
+                            or sk1 > 1
+                            or IMAGE_TO_INT[si1, sj1, sk1] != image
+                        ):
                             edges[i, j, k] = True
                             break
     return edges
@@ -324,10 +382,22 @@ def get_edges_w_flat_images(
     # create 3D array to store edges
     edges = np.zeros_like(labeled_array, dtype=np.bool_)
 
+    max_step = 1
+    for t in range(neighbor_transforms.shape[0]):
+        ax = abs(neighbor_transforms[t, 0])
+        ay = abs(neighbor_transforms[t, 1])
+        az = abs(neighbor_transforms[t, 2])
+        if ax > max_step:
+            max_step = ax
+        if ay > max_step:
+            max_step = ay
+        if az > max_step:
+            max_step = az
+
     for i in prange(nx):
-        interior_i = 1 <= i < nx - 1
+        interior_i = max_step <= i < nx - max_step
         for j in range(ny):
-            interior_ij = interior_i and (1 <= j < ny - 1)
+            interior_ij = interior_i and (max_step <= j < ny - max_step)
             for k in range(nz):
                 label = labeled_array[i, j, k]
                 if label == vacuum_label:
@@ -337,7 +407,7 @@ def get_edges_w_flat_images(
                 mi = images[flat_idx, 0]
                 mj = images[flat_idx, 1]
                 mk = images[flat_idx, 2]
-                interior = interior_ij and (1 <= k < nz - 1)
+                interior = interior_ij and (max_step <= k < nz - max_step)
                 for si, sj, sk in neighbor_transforms:
                     if interior:
                         ii = i + si
@@ -413,27 +483,28 @@ def get_differing_neighs(
 
         # get the label and image of this neighbor
         neigh_image = images[ii, jj, kk]
-
-        # update image to be relative to the current points transformation
-        if ssi == 0 and ssj == 0 and ssk == 0:
-            neigh_image = images[ii, jj, kk]
+        if neigh_image >= 27:
+            is_diff = True
+        elif ssi == 0 and ssj == 0 and ssk == 0:
+            is_diff = neigh_label != label0 or neigh_image != image0
         else:
-            neigh_image = images[ii, jj, kk]
             si1 = INT_TO_IMAGE[neigh_image, 0] + ssi
             sj1 = INT_TO_IMAGE[neigh_image, 1] + ssj
             sk1 = INT_TO_IMAGE[neigh_image, 2] + ssk
-            neigh_image = IMAGE_TO_INT[si1, sj1, sk1]
+            if si1 < -1 or si1 > 1 or sj1 < -1 or sj1 > 1 or sk1 < -1 or sk1 > 1:
+                is_diff = True
+            else:
+                neigh_image = IMAGE_TO_INT[si1, sj1, sk1]
+                is_diff = neigh_label != label0 or neigh_image != image0
 
         # compare to any previous labels and update our unique number
         if unique == 0:
-            if neigh_label != label0 or neigh_image != image0:
+            if is_diff:
                 label1 = neigh_label
                 image1 = neigh_image
                 unique = 1
         elif unique == 1:
-            if (neigh_label != label0 or neigh_image != image0) and (
-                neigh_label != label1 or neigh_image != image1
-            ):
+            if is_diff and (neigh_label != label1 or neigh_image != image1):
                 unique = 2
 
     return unique
@@ -485,16 +556,20 @@ def get_differing_neighs_thin(
             if val < value0:
                 continue
 
-        if ssi == 0 and ssj == 0 and ssk == 0:
-            neigh_image = images[ii, jj, kk]
+        neigh_image = images[ii, jj, kk]
+        if neigh_image >= 27:
+            diff0 = True
+        elif ssi == 0 and ssj == 0 and ssk == 0:
+            diff0 = (neigh_label != label0) or (neigh_image != image0)
         else:
-            neigh_image = images[ii, jj, kk]
             si1 = INT_TO_IMAGE[neigh_image, 0] + ssi
             sj1 = INT_TO_IMAGE[neigh_image, 1] + ssj
             sk1 = INT_TO_IMAGE[neigh_image, 2] + ssk
-            neigh_image = IMAGE_TO_INT[si1, sj1, sk1]
-
-        diff0 = (neigh_label != label0) or (neigh_image != image0)
+            if si1 < -1 or si1 > 1 or sj1 < -1 or sj1 > 1 or sk1 < -1 or sk1 > 1:
+                diff0 = True
+            else:
+                neigh_image = IMAGE_TO_INT[si1, sj1, sk1]
+                diff0 = (neigh_label != label0) or (neigh_image != image0)
 
         if unique == 0:
             if diff0:
@@ -963,9 +1038,22 @@ def condense_images_numba(images):
     n = images.shape[0]
     out = np.empty(n, dtype=np.uint8)
     for idx in prange(n):
-        out[idx] = (
-            (images[idx, 0] + 1) * 9 + (images[idx, 1] + 1) * 3 + (images[idx, 2] + 1)
-        )
+        c0 = images[idx, 0]
+        c1 = images[idx, 1]
+        c2 = images[idx, 2]
+        if c0 < -1:
+            c0 = -1
+        elif c0 > 1:
+            c0 = 1
+        if c1 < -1:
+            c1 = -1
+        elif c1 > 1:
+            c1 = 1
+        if c2 < -1:
+            c2 = -1
+        elif c2 > 1:
+            c2 = 1
+        out[idx] = (c0 + 1) * 9 + (c1 + 1) * 3 + (c2 + 1)
     return out
 
 
@@ -1033,9 +1121,25 @@ def update_labels_and_images(
                     continue
                 img = images[i, j, k]
                 maxima_shift = image_map[label]
+                if img >= 27:
+                    img = 13
+                if maxima_shift >= 27:
+                    maxima_shift = 13
                 si = INT_TO_IMAGE[img, 0] + INT_TO_IMAGE[maxima_shift, 0]
                 sj = INT_TO_IMAGE[img, 1] + INT_TO_IMAGE[maxima_shift, 1]
                 sk = INT_TO_IMAGE[img, 2] + INT_TO_IMAGE[maxima_shift, 2]
+                if si < -1:
+                    si = -1
+                elif si > 1:
+                    si = 1
+                if sj < -1:
+                    sj = -1
+                elif sj > 1:
+                    sj = 1
+                if sk < -1:
+                    sk = -1
+                elif sk > 1:
+                    sk = 1
                 images[i, j, k] = IMAGE_TO_INT[si, sj, sk]
                 labels[i, j, k] = label_map[label]
 

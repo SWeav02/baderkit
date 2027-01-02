@@ -591,3 +591,48 @@ class StructurePlotter(VtkPlotter):
         self._update_bond_meshes()
 
         return plotter
+
+    def measure_distance(self, site_i: int, site_j: int) -> float:
+        """Return the minimum-image periodic distance (Å) between two sites."""
+        dist, _ = self.structure.lattice.get_distance_and_image(
+            self.structure[site_i].frac_coords,
+            self.structure[site_j].frac_coords,
+        )
+        return float(dist)
+
+    def measure_angle(self, site_i: int, site_j: int, site_k: int) -> float:
+        """Return the bond angle (degrees) i-j-k centered at site_j."""
+        lat = self.structure.lattice
+        fj = self.structure[site_j].frac_coords
+        fi = self.structure[site_i].frac_coords
+        fk = self.structure[site_k].frac_coords
+        v1 = (fi - fj - np.round(fi - fj)) @ lat.matrix
+        v2 = (fk - fj - np.round(fk - fj)) @ lat.matrix
+        denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+        if denom < 1e-12:
+            return 0.0
+        cos_t = max(-1.0, min(1.0, float(np.dot(v1, v2)) / denom))
+        return float(np.degrees(np.arccos(cos_t)))
+
+    def to_scene_state(self):
+        """Serialize structure, atom, and bond styling to a SceneState."""
+        from baderkit.plotting.scene.state import AtomStyle, BondStyle
+
+        state = super().to_scene_state()
+        state.atoms = AtomStyle(
+            wrap_atoms=bool(self._wrap_atoms),
+            radii_scale=float(self._radii_scale),
+            metallicness=float(self._atom_metallicness),
+            roughness=float(self._atom_roughness),
+        )
+        state.bonds = BondStyle(
+            show=bool(self._show_bonds),
+            radius=float(self._bond_radius),
+            cutoff_scale=float(self._bond_cutoff_scale),
+            color=(
+                self._bond_color.hex_rgb
+                if self._bond_color is not None and hasattr(self._bond_color, "hex_rgb")
+                else None
+            ),
+        )
+        return state

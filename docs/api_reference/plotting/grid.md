@@ -1,1 +1,1 @@
-::: src.baderkit.plotting.GridPlotter
+::: src.baderkit.plotting.toolkit.grid.GridPlotter

@@ -26,21 +26,34 @@ class Structure(PymatgenStructure):
         lattice: Lattice,
         species: list[Species],
         frac_coords: list[NDArray],
-        symmetry_kwargs: dict = {},
+        coords_are_cartesian: bool = False,
+        symmetry_kwargs: dict | None = None,
         **kwargs,
     ):
-        # clean frac coords without mutating caller input
-        frac_coords = [
-            np.asarray(coord, dtype=np.float64) % 1.0 for coord in frac_coords
-        ]
-        super().__init__(lattice, species, frac_coords, **kwargs)
+        # Wrap fractional coordinates into [0, 1) without mutating caller input;
+        # never apply modulo to Cartesian coordinates (e.g. Niggli/primitive reductions).
+        if coords_are_cartesian:
+            clean_coords = [
+                np.asarray(coord, dtype=np.float64) for coord in frac_coords
+            ]
+        else:
+            clean_coords = [
+                np.asarray(coord, dtype=np.float64) % 1.0 for coord in frac_coords
+            ]
+        super().__init__(
+            lattice,
+            species,
+            clean_coords,
+            coords_are_cartesian=coords_are_cartesian,
+            **kwargs,
+        )
         # add labels to sites. This is to add backwards compatability to the
         # relabel_sites method that doesn't exist in earlier versions of pymatgen
         for site in self:
             site.properties["label"] = site.specie.symbol
 
         # cache for symmetry data
-        self._symmetry_kwargs = symmetry_kwargs
+        self._symmetry_kwargs = {} if symmetry_kwargs is None else dict(symmetry_kwargs)
         self._symmetry_data = None
         self._last_symmetry_save = None
         self._spacegroup_analyzer = None

@@ -9,8 +9,18 @@ from numpy.typing import NDArray
 from baderkit._base_analysis import BaseAnalysis
 from baderkit.bader.bader import Bader
 from baderkit.global_numba.basic import merge_frac_coords_weighted
-from baderkit.global_numba.basins import get_manifold_labels
-from baderkit.global_numba.critical_points import get_saddle_saddle_connections
+from baderkit.global_numba.basins import get_manifold_labels, get_thin_basin_edges
+from baderkit.global_numba.critical_points import (
+    find_potential_saddle_points,
+    get_saddle_connections,
+    get_saddle_eigenvector,
+    get_saddle_saddle_connections,
+    refine_critical_points,
+    remove_adjacent_saddles,
+    trace_gradient_path,
+    trace_saddle_saddle_path,
+)
+from baderkit.global_numba.persistence import remove_low_persistence_saddles
 from baderkit.global_numba.transforms import INT_TO_IMAGE
 from baderkit.toolkit import Grid
 
@@ -108,6 +118,8 @@ class CriticalPoints(BaseAnalysis):
         "saddle1_persistence_groups",
         "saddle2_persistence_groups",
         "maxima_persistence_groups",
+        "saddle1_raw_connections",
+        "saddle2_raw_connections",
         "manifold_labels",
         "morse_graph",
     ]
@@ -182,18 +194,27 @@ class CriticalPoints(BaseAnalysis):
 
         """
         if self._manifold_labels is None:
+            from numba.typed import List as NumbaList
+
             neighbor_transforms, neighbor_dists, _, _ = (
                 self.bader.reference_grid.point_neighbor_voronoi_transforms
             )
+
+            max_groups_typed = NumbaList()
+            for g in self.maxima_persistence_groups:
+                max_groups_typed.append(np.ascontiguousarray(g, dtype=np.int64))
+            min_groups_typed = NumbaList()
+            for g in self.minima_persistence_groups:
+                min_groups_typed.append(np.ascontiguousarray(g, dtype=np.int64))
 
             # neighbor_transforms, neighbor_dists = self.bader.reference_grid.point_neighbor_transforms
             self._manifold_labels = get_manifold_labels(
                 maxima_labels=self.bader.maxima_basin_labels,
                 maxima_images=self.bader.maxima_basin_images,
-                maxima_groups=self.maxima_persistence_groups,
+                maxima_groups=max_groups_typed,
                 minima_labels=self.bader.minima_basin_labels,
                 minima_images=self.bader.minima_basin_images,
-                minima_groups=self.minima_persistence_groups,
+                minima_groups=min_groups_typed,
                 neighbor_transforms=neighbor_transforms,
                 maxima_vacuum_label=len(self.bader.maxima_frac),
                 minima_vacuum_label=len(self.bader.minima_frac),
@@ -232,24 +253,167 @@ class CriticalPoints(BaseAnalysis):
             self._get_extrema_persistence_groups()
         return self._minima_persistence_groups
 
+    def _compute_refined_saddles(self, use_minima: bool) -> None:
+        """
+        Compute strict sub-voxel Newton-refined saddle points specifically for
+        CriticalPoints & Morse manifold visualization without altering legacy
+        Bader/ElfLabeler/BasinOverlap saddle results.
+        """
+        if use_minima:
+            labels = self.bader.minima_basin_labels
+            images = self.bader.minima_basin_images
+            extrema_vox = self.bader.minima_vox
+            saddle_morses = np.array((1, 21), dtype=np.int64)
+            saddle_type = 1
+        else:
+            labels = self.bader.maxima_basin_labels
+            images = self.bader.maxima_basin_images
+            extrema_vox = self.bader.maxima_vox
+            saddle_morses = np.array((2, 21), dtype=np.int64)
+            saddle_type = 2
+
+        transforms, _ = self.reference_grid.point_neighbor_transforms
+        edge_mask = get_thin_basin_edges(
+            data=self.reference_grid.total,
+            labels=labels,
+            images=images,
+            neighbor_transforms=transforms,
+            use_minima=use_minima,
+            vacuum_label=len(extrema_vox),
+        )
+        saddle_mask = find_potential_saddle_points(
+            data=self.reference_grid.total,
+            edge_mask=edge_mask,
+            lattice=self.reference_grid.matrix,
+            transforms=transforms,
+            use_minima=use_minima,
+        )
+        saddle_vox = np.argwhere(saddle_mask)
+        if len(saddle_vox) == 0:
+            setattr(self, f"_saddle{saddle_type}_vox", np.empty((0, 3), dtype=np.int64))
+            setattr(
+                self, f"_saddle{saddle_type}_frac", np.empty((0, 3), dtype=np.float64)
+            )
+            setattr(
+                self, f"_saddle{saddle_type}_cart", np.empty((0, 3), dtype=np.float64)
+            )
+            setattr(self, f"_saddle{saddle_type}_values", np.empty(0, dtype=np.float64))
+            setattr(
+                self,
+                f"_saddle{saddle_type}_raw_connections",
+                np.empty((0, 4), dtype=np.int16),
+            )
+            return
+
+        saddle_connections = get_saddle_connections(
+            saddle_coords=saddle_vox,
+            data=self.reference_grid.total,
+            labels=labels,
+            images=images,
+            use_minima=use_minima,
+            vacuum_label=len(extrema_vox),
+        )
+        refined_coords, successes, _ = refine_critical_points(
+            critical_coords=saddle_vox,
+            data=self.reference_grid.total,
+            matrix=self.reference_grid.matrix,
+            target_indices=saddle_morses,
+            max_change=1.5,
+            max_iter=150,
+            grad_tol=1e-4,
+            h=0.25,
+            eig_rel_tol=1e-3,
+        )
+        shape = self.reference_grid.shape
+        if np.any(successes):
+            refined_coords = refined_coords[successes]
+            saddle_connections = saddle_connections[successes]
+        else:
+            refined_coords = np.empty((0, 3), dtype=np.float64)
+            saddle_connections = np.empty((0, 4), dtype=np.int16)
+
+        if len(refined_coords) > 0:
+            refined_coords = np.mod(refined_coords, shape)
+            important = remove_adjacent_saddles(
+                refined_vox=refined_coords,
+                shape=shape,
+            )
+            refined_coords = refined_coords[important]
+            saddle_connections = saddle_connections[important]
+
+            saddle_vox = np.round(refined_coords).astype(np.int64) % shape
+            saddle_vox, unique_indices = np.unique(
+                saddle_vox, axis=0, return_index=True
+            )
+            refined_coords = refined_coords[unique_indices]
+            saddle_connections = saddle_connections[unique_indices]
+        else:
+            saddle_vox = np.empty((0, 3), dtype=np.int64)
+
+        saddle_mask[:] = False
+        if len(saddle_vox) > 0:
+            saddle_mask[saddle_vox[:, 0], saddle_vox[:, 1], saddle_vox[:, 2]] = True
+            important = remove_low_persistence_saddles(
+                data=self.reference_grid.total,
+                labels=labels,
+                saddle_mask=saddle_mask,
+                saddle_vox=saddle_vox,
+                persistence_tol=self.bader.persistence_tol * 10,
+                matrix=self.reference_grid.matrix,
+                max_cart_offset=0.5,
+                min_cart_offset=self.reference_grid.max_point_dist * 2,
+                n_divide=3,
+                use_minima=use_minima,
+            )
+            saddle_vox = saddle_vox[important]
+            refined_coords = refined_coords[important]
+            saddle_connections = saddle_connections[important]
+            saddle_frac = np.mod(refined_coords, shape) / shape
+            saddle_cart = self.reference_grid.frac_to_cart(saddle_frac)
+            saddle_vals = self.reference_grid.values_at(saddle_frac, method="cubic")
+        else:
+            saddle_frac = np.empty((0, 3), dtype=np.float64)
+            saddle_cart = np.empty((0, 3), dtype=np.float64)
+            saddle_vals = np.empty(0, dtype=np.float64)
+
+        setattr(self, f"_saddle{saddle_type}_vox", saddle_vox)
+        setattr(self, f"_saddle{saddle_type}_frac", saddle_frac)
+        setattr(self, f"_saddle{saddle_type}_cart", saddle_cart)
+        setattr(self, f"_saddle{saddle_type}_values", saddle_vals)
+        setattr(self, f"_saddle{saddle_type}_raw_connections", saddle_connections)
+
     ####################################################################################################
     # 1-Saddles
     ####################################################################################################
     @property
     def saddle1_vox(self) -> NDArray:
-        return self.bader.saddle1_vox
+        if self._saddle1_vox is None:
+            self._compute_refined_saddles(use_minima=True)
+        return self._saddle1_vox
 
     @property
     def saddle1_frac(self) -> NDArray:
-        return self.bader.saddle1_frac
+        if self._saddle1_frac is None:
+            self._compute_refined_saddles(use_minima=True)
+        return self._saddle1_frac
 
     @property
     def saddle1_cart(self) -> NDArray:
-        return self.bader.saddle1_cart
+        if self._saddle1_cart is None:
+            self._compute_refined_saddles(use_minima=True)
+        return self._saddle1_cart
 
     @property
     def saddle1_values(self) -> NDArray:
-        return self.bader.saddle1_ref_values
+        if self._saddle1_values is None:
+            self._compute_refined_saddles(use_minima=True)
+        return self._saddle1_values
+
+    @property
+    def saddle1_raw_connections(self) -> NDArray:
+        if self._saddle1_raw_connections is None:
+            self._compute_refined_saddles(use_minima=True)
+        return self._saddle1_raw_connections
 
     @property
     def saddle1_group_types(self):
@@ -270,7 +434,7 @@ class CriticalPoints(BaseAnalysis):
     @property
     def saddle1_minima_connections(self):
         if self._saddle1_minima_connections is None:
-            conns = self.bader.saddle1_connections
+            conns = self.saddle1_raw_connections
             saddle_indices = np.arange(len(conns))
             # get first part
             ext1 = conns[:, 0]
@@ -291,19 +455,33 @@ class CriticalPoints(BaseAnalysis):
 
     @property
     def saddle2_vox(self) -> NDArray:
-        return self.bader.saddle2_vox
+        if self._saddle2_vox is None:
+            self._compute_refined_saddles(use_minima=False)
+        return self._saddle2_vox
 
     @property
     def saddle2_frac(self) -> NDArray:
-        return self.bader.saddle2_frac
+        if self._saddle2_frac is None:
+            self._compute_refined_saddles(use_minima=False)
+        return self._saddle2_frac
 
     @property
     def saddle2_cart(self) -> NDArray:
-        return self.bader.saddle2_cart
+        if self._saddle2_cart is None:
+            self._compute_refined_saddles(use_minima=False)
+        return self._saddle2_cart
 
     @property
     def saddle2_values(self) -> NDArray:
-        return self.bader.saddle2_ref_values
+        if self._saddle2_values is None:
+            self._compute_refined_saddles(use_minima=False)
+        return self._saddle2_values
+
+    @property
+    def saddle2_raw_connections(self) -> NDArray:
+        if self._saddle2_raw_connections is None:
+            self._compute_refined_saddles(use_minima=False)
+        return self._saddle2_raw_connections
 
     @property
     def saddle2_group_types(self):
@@ -324,7 +502,7 @@ class CriticalPoints(BaseAnalysis):
     @property
     def saddle2_maxima_connections(self):
         if self._saddle2_maxima_connections is None:
-            conns = self.bader.saddle2_connections
+            conns = self.saddle2_raw_connections
             saddle_indices = np.arange(len(conns))
             # get first part
             ext1 = conns[:, 0]
@@ -462,11 +640,44 @@ class CriticalPoints(BaseAnalysis):
         )
         unique_connections = saddle_connections[indices]
 
+        # Enforce monotonicity: 2-saddles must lie at or above 1-saddles
+        if len(unique_connections) > 0:
+            s1_vals = self.saddle1_values
+            s2_vals = self.saddle2_values
+            keep = [
+                k
+                for k, (s1, s2, _) in enumerate(unique_connections)
+                if s1 < len(s1_vals)
+                and s2 < len(s2_vals)
+                and s2_vals[s2] >= s1_vals[s1] - 1e-4
+            ]
+            unique_connections = (
+                unique_connections[keep] if keep else np.empty((0, 3), dtype=np.uint16)
+            )
+
         self._saddle_saddle_connections = unique_connections
+
+    @staticmethod
+    def _align_frac_to_ref(frac: NDArray, ref_frac: NDArray) -> NDArray:
+        f = np.asarray(frac, dtype=np.float64)
+        r = np.asarray(ref_frac, dtype=np.float64)
+        return r + ((f - r) - np.round(f - r))
+
+    def _smooth_frac_path(self, path: NDArray, iterations: int = 3) -> NDArray:
+        if len(path) < 3:
+            return path
+        pts = np.asarray(path, dtype=np.float64).copy()
+        for _ in range(iterations):
+            nxt = pts.copy()
+            nxt[1:-1] = 0.5 * pts[1:-1] + 0.25 * (pts[:-2] + pts[2:])
+            pts = nxt
+        return pts
 
     def _get_morse_graph(self) -> MultiDiGraph:
         # get graph
         graph = MultiDiGraph()
+        shape = np.asarray(self.reference_grid.shape, dtype=np.int64)
+        data = np.ascontiguousarray(self.reference_grid.total, dtype=np.float64)
 
         # add each critical point
         for crit_type, crit_name in enumerate(
@@ -490,17 +701,17 @@ class CriticalPoints(BaseAnalysis):
                 # if we have a ring/cage, we want to get the average coords
                 # so edges display reasonably well.
                 if group_type != 0:
-                    group_frac = group / self.reference_grid.shape
+                    group_frac = group / shape
                     # adjust to be as close to each other as possible
-                    ref = vox / self.reference_grid.shape
+                    ref = vox / shape
                     group_frac = group_frac - np.round(group_frac - ref)
                     # convert back to voxel coords
-                    group = (group_frac * self.reference_grid.shape).astype(np.int32)
-                    nx, ny, nz = self.reference_grid.shape
+                    group = (group_frac * shape).astype(np.int32)
+                    nx, ny, nz = shape
                     # also get the average frac coord when this group is combined
                     frac = merge_frac_coords_weighted(
                         frac_coords=group_frac,
-                        values=self.reference_grid.total[
+                        values=data[
                             group[:, 0] % nx,
                             group[:, 1] % ny,
                             group[:, 2] % nz,
@@ -521,102 +732,211 @@ class CriticalPoints(BaseAnalysis):
                     group_type=group_type,
                 )
 
-        # add connections from saddles to extrema
-        saddle1_conns = self.saddle1_minima_connections
-        saddle2_conns = self.saddle2_maxima_connections
+        # Helper to trace curved 1D integral paths from saddles
+        minima_frac_arr = (
+            np.ascontiguousarray(self.minima_frac, dtype=np.float64)
+            if len(self.minima_frac) > 0
+            else np.empty((0, 3), dtype=np.float64)
+        )
+        maxima_frac_arr = (
+            np.ascontiguousarray(self.maxima_frac, dtype=np.float64)
+            if len(self.maxima_frac) > 0
+            else np.empty((0, 3), dtype=np.float64)
+        )
 
-        # Add saddle1 to minima connections
-        for saddle_idx, min_idx, image in saddle1_conns:
+        # Add saddle1 to minima connections (trace 1D stable manifold along -grad)
+        traced_s1_pairs: set[tuple[int, int]] = set()
+        if len(self.saddle1_frac) > 0 and len(minima_frac_arr) > 0:
+            for s_idx, s_frac in enumerate(self.saddle1_frac):
+                s_node = f"saddle1_{s_idx}"
+                if s_node not in graph:
+                    continue
+                s_vox = np.ascontiguousarray(s_frac * shape, dtype=np.float64)
+                vx, vy, vz = get_saddle_eigenvector(s_vox, data, False, 0.25)
+                for sign in (1.0, -1.0):
+                    raw_path, n_pts, target_idx, shx, shy, shz = trace_gradient_path(
+                        s_vox,
+                        sign * vx,
+                        sign * vy,
+                        sign * vz,
+                        data,
+                        minima_frac_arr,
+                        shape,
+                        False,
+                        0.25,
+                        0.15,
+                        400,
+                    )
+                    if target_idx >= 0 and n_pts >= 2:
+                        m_node = f"minima_{target_idx}"
+                        if m_node in graph:
+                            pf = raw_path[:n_pts].copy()
+                            graph.add_edge(s_node, m_node, p0=pf[0], p1=pf[-1], path=pf)
+                            graph.add_edge(
+                                m_node, s_node, p0=pf[-1], p1=pf[0], path=pf[::-1]
+                            )
+                            traced_s1_pairs.add((s_idx, int(target_idx)))
+
+        # Fallback straight connections for any saddle1-minima pairs not reached by RK2
+        for saddle_idx, min_idx, image in self.saddle1_minima_connections:
+            if (int(saddle_idx), int(min_idx)) in traced_s1_pairs:
+                continue
             saddle_node = f"saddle1_{saddle_idx}"
             min_node = f"minima_{min_idx}"
+            if saddle_node not in graph or min_node not in graph:
+                continue
 
-            # get saddle coord and minima group
-            saddle_frac = graph.nodes[saddle_node]["frac_coords"]
-            min_group_frac = (
-                graph.nodes[min_node]["voxel_group"] / self.reference_grid.shape
+            saddle_frac = self._align_frac_to_ref(
+                graph.nodes[saddle_node]["frac_coords"],
+                graph.nodes[saddle_node]["vox_coords"] / shape,
             )
+            min_group_frac = graph.nodes[min_node]["voxel_group"] / shape
             min_group_frac += INT_TO_IMAGE[image]
 
-            # get shortest distance
-            d2 = np.sum(
-                (min_group_frac - saddle_frac) ** 2, axis=1
-            )  # squared distances
-            idx = np.argmin(d2)
-            closest_coord = min_group_frac[idx]
+            d2 = np.sum((min_group_frac - saddle_frac) ** 2, axis=1)
+            closest_coord = min_group_frac[int(np.argmin(d2))]
+            pf = np.vstack((saddle_frac, closest_coord))
 
-            # add forward and reverse direction edges to graph
-            # saddle to minima
             graph.add_edge(
-                saddle_node,
-                min_node,
-                p0=saddle_frac,
-                p1=closest_coord,
+                saddle_node, min_node, p0=saddle_frac, p1=closest_coord, path=pf
+            )
+            graph.add_edge(
+                min_node, saddle_node, p1=saddle_frac, p0=closest_coord, path=pf[::-1]
             )
 
-            # reverse
-            # minima to saddle
-            graph.add_edge(
-                min_node,
-                saddle_node,
-                p1=saddle_frac,
-                p0=closest_coord,
-            )
+        # Add saddle2 to maxima connections (trace 1D unstable manifold / bond paths along +grad)
+        traced_s2_pairs: set[tuple[int, int]] = set()
+        if len(self.saddle2_frac) > 0 and len(maxima_frac_arr) > 0:
+            for s_idx, s_frac in enumerate(self.saddle2_frac):
+                s_node = f"saddle2_{s_idx}"
+                if s_node not in graph:
+                    continue
+                s_vox = np.ascontiguousarray(s_frac * shape, dtype=np.float64)
+                vx, vy, vz = get_saddle_eigenvector(s_vox, data, True, 0.25)
+                for sign in (1.0, -1.0):
+                    raw_path, n_pts, target_idx, shx, shy, shz = trace_gradient_path(
+                        s_vox,
+                        sign * vx,
+                        sign * vy,
+                        sign * vz,
+                        data,
+                        maxima_frac_arr,
+                        shape,
+                        True,
+                        0.25,
+                        0.15,
+                        400,
+                    )
+                    if target_idx >= 0 and n_pts >= 2:
+                        m_node = f"maxima_{target_idx}"
+                        if m_node in graph:
+                            pf = raw_path[:n_pts].copy()
+                            graph.add_edge(s_node, m_node, p0=pf[0], p1=pf[-1], path=pf)
+                            graph.add_edge(
+                                m_node, s_node, p0=pf[-1], p1=pf[0], path=pf[::-1]
+                            )
+                            traced_s2_pairs.add((s_idx, int(target_idx)))
 
-        # Add saddle2 to maxima connections
-        for saddle_idx, max_idx, image in saddle2_conns:
+        # Fallback straight connections for any saddle2-maxima pairs not reached by RK2
+        for saddle_idx, max_idx, image in self.saddle2_maxima_connections:
+            if (int(saddle_idx), int(max_idx)) in traced_s2_pairs:
+                continue
             saddle_node = f"saddle2_{saddle_idx}"
             max_node = f"maxima_{max_idx}"
+            if saddle_node not in graph or max_node not in graph:
+                continue
 
-            # get saddle coord and maxima group
-            saddle_frac = graph.nodes[saddle_node]["frac_coords"]
-            max_group_frac = (
-                graph.nodes[max_node]["voxel_group"] / self.reference_grid.shape
+            saddle_frac = self._align_frac_to_ref(
+                graph.nodes[saddle_node]["frac_coords"],
+                graph.nodes[saddle_node]["vox_coords"] / shape,
             )
+            max_group_frac = graph.nodes[max_node]["voxel_group"] / shape
             max_group_frac += INT_TO_IMAGE[image]
 
-            # get shortest distance
-            d2 = np.sum(
-                (max_group_frac - saddle_frac) ** 2, axis=1
-            )  # squared distances
-            idx = np.argmin(d2)
-            closest_coord = max_group_frac[idx]
+            d2 = np.sum((max_group_frac - saddle_frac) ** 2, axis=1)
+            closest_coord = max_group_frac[int(np.argmin(d2))]
+            pf = np.vstack((saddle_frac, closest_coord))
 
-            # add forward and reverse direction edges to graph
-            # saddle to maxima
             graph.add_edge(
-                saddle_node,
-                max_node,
-                p0=saddle_frac,
-                p1=closest_coord,
+                saddle_node, max_node, p0=saddle_frac, p1=closest_coord, path=pf
+            )
+            graph.add_edge(
+                max_node, saddle_node, p1=saddle_frac, p0=closest_coord, path=pf[::-1]
             )
 
-            # reverse
-            # maxima to saddle
-            graph.add_edge(
-                max_node,
-                saddle_node,
-                p1=saddle_frac,
-                p0=closest_coord,
-            )
-
-        # add saddle1 to saddle2
+        # add saddle1 to saddle2 (with periodic-image-aware smoothed manifold BFS paths)
         saddle_saddle_connections = self.saddle_saddle_connections
-        for saddle1_idx, saddle2_idx, image in saddle_saddle_connections:
-            saddle1_node = f"saddle1_{saddle1_idx}"
-            saddle2_node = f"saddle2_{saddle2_idx}"
+        if len(saddle_saddle_connections) > 0:
+            neighbor_transforms, _ = self.reference_grid.point_neighbor_transforms
+            m_labels = self.manifold_labels
+            for saddle1_idx, saddle2_idx, image in saddle_saddle_connections:
+                saddle1_node = f"saddle1_{saddle1_idx}"
+                saddle2_node = f"saddle2_{saddle2_idx}"
+                if saddle1_node not in graph or saddle2_node not in graph:
+                    continue
 
-            saddle1_frac = graph.nodes[saddle1_node]["frac_coords"]
-            saddle2_frac = (
-                graph.nodes[saddle2_node]["frac_coords"] + INT_TO_IMAGE[image]
-            )
+                s1_vox = self.saddle1_vox[int(saddle1_idx)]
+                s2_vox = self.saddle2_vox[int(saddle2_idx)]
+                img_int = int(image)
+                shift_vec = INT_TO_IMAGE[img_int]
+                saddle1_frac = self._align_frac_to_ref(
+                    graph.nodes[saddle1_node]["frac_coords"],
+                    s1_vox / shape,
+                )
+                saddle2_frac = (
+                    self._align_frac_to_ref(
+                        graph.nodes[saddle2_node]["frac_coords"],
+                        s2_vox / shape,
+                    )
+                    + shift_vec
+                )
 
-            # saddle1 to saddle2
-            graph.add_edge(saddle1_node, saddle2_node, p0=saddle1_frac, p1=saddle2_frac)
+                bfs_path = trace_saddle_saddle_path(
+                    s1_vox, s2_vox, img_int, m_labels, neighbor_transforms, 80000
+                )
+                if len(bfs_path) >= 2:
+                    # Anchor endpoints smoothly without 1.0-cell periodic jumps
+                    bfs_path[0] = self._align_frac_to_ref(saddle1_frac, bfs_path[0])
+                    bfs_path[-1] = self._align_frac_to_ref(saddle2_frac, bfs_path[-1])
+                    pf = self._smooth_frac_path(bfs_path, iterations=5)
+                else:
+                    pf = np.vstack((saddle1_frac, saddle2_frac))
 
-            # saddle2 to saddle1
-            graph.add_edge(saddle2_node, saddle1_node, p1=saddle1_frac, p0=saddle2_frac)
+                graph.add_edge(
+                    saddle1_node,
+                    saddle2_node,
+                    p0=pf[0],
+                    p1=pf[-1],
+                    path=pf,
+                )
+                graph.add_edge(
+                    saddle2_node,
+                    saddle1_node,
+                    p1=pf[0],
+                    p0=pf[-1],
+                    path=pf[::-1],
+                )
 
         return graph
 
-    def to_dict(self):
-        pass
+    def to_dict(self, serializable: bool = False):
+        def _fmt(arr):
+            a = np.asarray(arr, dtype=np.float64)
+            return a.tolist() if serializable else a
+
+        return {
+            "n_minima": int(len(self.minima_frac)),
+            "n_saddle1": int(len(self.saddle1_frac)),
+            "n_saddle2": int(len(self.saddle2_frac)),
+            "n_maxima": int(len(self.maxima_frac)),
+            "minima_frac": _fmt(self.minima_frac),
+            "saddle1_frac": _fmt(self.saddle1_frac),
+            "saddle2_frac": _fmt(self.saddle2_frac),
+            "maxima_frac": _fmt(self.maxima_frac),
+        }
+
+    def to_plotter(self, **kwargs):
+        """Return a CriticalPointsPlotter for visualizing critical points and paths."""
+        from baderkit.plotting import CriticalPointsPlotter
+
+        return CriticalPointsPlotter(self, **kwargs)

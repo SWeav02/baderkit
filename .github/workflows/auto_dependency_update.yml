@@ -1,0 +1,71 @@
+# Weekly dependency refresh: upgrades lockfiles, runs full tests, and opens a PR
+# ONLY when all tests and builds pass so broken updates never land automatically.
+
+name: Auto Update Dependencies
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"  # Every Monday at 09:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Upgrade Python lockfile
+        run: uv lock --upgrade
+
+      - name: Run full Python test suite against upgraded deps
+        run: |
+          uv sync --extra test --extra gui --extra dft --extra docs
+          uv run pytest --durations=10
+          uv run mkdocs build
+
+      - name: Verify wheel and sdist build cleanly
+        run: uv build --out-dir dist_check && rm -rf dist_check
+
+      - name: Setup Node.js and check frontend build
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Refresh frontend deps & verify build
+        working-directory: desktop
+        run: |
+          npm install --no-audit --no-fund
+          npm update
+          npm run build
+
+      - name: Open PR if lockfiles changed and all tests passed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet; then
+            echo "No dependency updates available."
+            exit 0
+          fi
+          BRANCH="chore/auto-deps-$(date +%Y-%m-%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add uv.lock desktop/package-lock.json
+          git commit -m "chore: automated dependency update (tests passing)"
+          git push -u origin "$BRANCH" --force
+          gh pr create \
+            --title "chore: automated dependency update ($(date +%Y-%m-%d))" \
+            --body "Automated lockfile refresh. All Python tests, docs build, wheel/sdist build, and desktop frontend build passed." \
+            --base main \
+            --head "$BRANCH" || true

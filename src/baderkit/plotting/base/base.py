@@ -824,3 +824,40 @@ class VtkPlotter(ABC):
             else:
                 size[1] = round(size[1] / resize_ratio)
             ren_win.SetSize(size)
+
+    def to_scene_state(self):
+        """Serialize core lighting and camera settings to a backend-agnostic SceneState."""
+        from baderkit.plotting.scene.state import (
+            CameraState,
+            LightState,
+            SceneState,
+        )
+
+        hkl = tuple(int(x) for x in getattr(self, "_camera_hkl", (1, 0, 0)))
+        bg = (
+            self._background_color
+            if isinstance(self._background_color, str)
+            else pv.Color(self._background_color).hex_rgb
+        )
+        lc = (
+            self._light_color.hex_rgb
+            if hasattr(self._light_color, "hex_rgb")
+            else str(self._light_color)
+        )
+        return SceneState(
+            camera=CameraState(
+                hkl=hkl,
+                rotation=float(getattr(self, "_camera_rotation", 0.0)),
+                distance=float(getattr(self, "_camera_distance", 12.0)),
+                parallel_projection=bool(self._parallel_projection),
+            ),
+            lighting=LightState(
+                color=lc,
+                intensity=float(self._light_intensity),
+                pbr=bool(self._pbr),
+                background_color=bg,
+                show_lattice=bool(self._show_lattice),
+                lattice_thickness=float(self._lattice_thickness),
+                show_axes=bool(self._show_axes),
+            ),
+        )

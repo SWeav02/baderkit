@@ -174,3 +174,101 @@ def test_critical_points_extrema_persistence_groups():
     cp = CriticalPoints(charge_grid=chg)
     assert len(cp.maxima_group_types) == len(cp.bader.maxima_vox)
     assert len(cp.minima_group_types) == len(cp.bader.minima_vox)
+
+
+def test_critical_points_ca2n_no_segfault_and_deterministic():
+    """CriticalPoints on Ca2N CHGCAR/ELFCAR must be deterministic without segfaults."""
+    chg = Grid.from_vasp(TEST_CHGCAR)
+    elf = Grid.from_vasp(TEST_ELFCAR)
+    for method in ("neargrid-weight", "neargrid", "weight"):
+        counts = []
+        for _ in range(3):
+            cp = CriticalPoints(charge_grid=chg, reference_grid=elf, method=method)
+            counts.append(
+                (
+                    len(cp.maxima_frac),
+                    len(cp.minima_frac),
+                    len(cp.saddle1_frac),
+                    len(cp.saddle2_frac),
+                )
+            )
+        assert len(set(counts)) == 1, f"Non-deterministic {method}: {counts}"
+
+
+def test_saddles_subvoxel_refined_and_curved_morse_paths():
+    """Saddles refine to small gradients and morse_graph edges carry curved paths."""
+    from baderkit.global_numba.interpolation import spline_grad_and_hess
+
+    chg = Grid.from_vasp(TEST_CHGCAR)
+    cp = CriticalPoints(charge_grid=chg, reference_grid=chg, method="weight")
+    shape = np.asarray(chg.shape, dtype=np.float64)
+    for sfrac in cp.saddle2_frac:
+        g, _ = spline_grad_and_hess(sfrac * shape, chg.total, 0.25)
+        assert float(np.linalg.norm(g)) < 5e-3
+    mg = cp.morse_graph
+    assert len(mg.edges) > 0
+    assert any(len(d.get("path", [])) > 2 for d in mg.edges.values())
+    # Monotonic saddle-saddle pairs and zero periodic 1-cell wrap streaks on traced paths
+    for s1, s2, _ in cp.saddle_saddle_connections:
+        assert cp.saddle2_values[s2] >= cp.saddle1_values[s1] - 1e-4
+    for (u, v, _), d in mg.edges.items():
+        p = d.get("path")
+        if p is None or len(p) < 2:
+            continue
+        types = {mg.nodes[u].get("type_idx"), mg.nodes[v].get("type_idx")}
+        if types == {1, 2} or len(p) > 2:
+            max_jump = float(np.max(np.linalg.norm(np.diff(p, axis=0), axis=1)))
+            assert max_jump < 0.25, f"Periodic wrap jump on {u}->{v}: {max_jump}"
+    d = cp.to_dict(serializable=True)
+    assert d["n_saddle2"] == len(cp.saddle2_frac)
+
+
+def test_structure_cartesian_init_and_ca2n_niggli_primitive_transforms():
+    """Structure(coords_are_cartesian=True) must not modulo Angstrom coords."""
+    from pymatgen.core import Lattice
+
+    from baderkit.toolkit.structure import Structure
+    from baderkit.toolkit.transform import transform_structure_and_grids
+
+    lat = Lattice.cubic(5.0)
+    cart_pts = [[0.0, 0.0, 0.0], [2.5, 2.5, 2.5]]
+    st = Structure(lat, ["Si", "Si"], cart_pts, coords_are_cartesian=True)
+    np.testing.assert_allclose(st.cart_coords, cart_pts, atol=1e-6)
+    np.testing.assert_allclose(
+        st.frac_coords, [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]], atol=1e-6
+    )
+
+    chg = Grid.from_vasp(TEST_CHGCAR)
+    s_conv, gs_conv, _ = transform_structure_and_grids(
+        chg.structure, {"charge_grid": chg}, mode="conventional"
+    )
+    assert len(s_conv) == 9
+    conv_min_d = float(np.min(s_conv.distance_matrix + np.eye(len(s_conv)) * 99.0))
+
+    # conventional -> niggli preserves geometry, distances, electron count & density
+    s_nig, gs_nig, info_nig = transform_structure_and_grids(
+        s_conv, gs_conv, mode="niggli"
+    )
+    assert len(s_nig) == 9
+    assert info_nig["det"] == pytest.approx(1.0, abs=1e-4)
+    assert gs_nig["charge_grid"].total.mean() == pytest.approx(
+        gs_conv["charge_grid"].total.mean(), rel=1e-3
+    )
+    nig_min_d = float(np.min(s_nig.distance_matrix + np.eye(len(s_nig)) * 99.0))
+    assert nig_min_d == pytest.approx(conv_min_d, abs=1e-3)
+    for idx in range(len(s_nig)):
+        v_orig = gs_conv["charge_grid"].values_at(
+            s_conv.lattice.get_fractional_coords(s_nig[idx].coords) % 1.0
+        )
+        v_new = gs_nig["charge_grid"].values_at(s_nig[idx].frac_coords % 1.0)
+        assert v_new == pytest.approx(v_orig, rel=1e-2, abs=1e-2)
+
+    # conventional -> primitive preserves geometry, distances & electron count
+    s_prim, gs_prim, info_prim = transform_structure_and_grids(
+        s_conv, gs_conv, mode="primitive"
+    )
+    assert len(s_prim) == 3
+    assert info_prim["vol_ratio"] == pytest.approx(1.0 / 3.0, rel=1e-3)
+    assert gs_prim["charge_grid"].total.mean() == pytest.approx(25.0, rel=1e-2)
+    prim_min_d = float(np.min(s_prim.distance_matrix + np.eye(len(s_prim)) * 99.0))
+    assert prim_min_d == pytest.approx(conv_min_d, abs=1e-3)

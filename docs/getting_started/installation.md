@@ -58,23 +58,46 @@
     baderkit --help
     ```
 
-=== "GUI App (Optional)"
+=== "Desktop App (Standalone Installer)"
 
-    In addition to the core package, there is an optional GUI feature which allows
-    for easy viewing and plotting of results. This requires extra dependencies which
-    can be installed through pip.
+    Self-contained **BaderKit Studio** desktop installers bundle Python and the
+    `baderkit-server` sidecar so no Python setup is required:
+
+    - **Windows (primary):** `.exe` (NSIS) / `.msi`
+    - **Linux (primary):** `.deb` / `.AppImage`
+    - **macOS (secondary):** `.dmg`
+
+    !!! note "Unsigned Builds"
+        Installers are currently unsigned. You may need to confirm the OS
+        security prompt on first launch.
+
+=== "GUI App (Python Package)"
+
+    The lightweight multi-tab **BaderKit Studio** GUI runs directly in your
+    browser with no PyQt5 or VTK required:
 
     === "uv"
         ```bash
-        uv pip install baderkit[gui]
+        uv pip install "baderkit[gui]"
+        baderkit gui
         ```
 
     === "pip"
         ```bash
-        pip install baderkit[gui]
+        pip install "baderkit[gui]"
+        baderkit gui
         ```
 
-    !!! Note
-        This is kept as optional as the GUI requires significantly more dependencies
-        than the base app. Unfortunately, this means conda cannot
-        be used, as it does not allow for optional dependencies.
+    For the legacy PyQt5/PyVistaQt window, install `baderkit[legacy-gui]` and run
+    `baderkit gui --legacy-qt`.
+
+=== "Optional DFT Automation"
+
+    To enable OS keyring storage for Materials Project API keys and automated
+    QE/GPAW workflows (engines themselves are installed on demand into
+    `~/.baderkit/envs/`):
+
+    ```bash
+    pip install "baderkit[dft]"
+    baderkit dft status
+    ```

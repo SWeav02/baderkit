@@ -945,3 +945,9 @@ class BasinOverlap(BaseElfAnalysis):
         self._shared_basins = shared
         self._core_basins = cores
         self._atom_shell_charges = atom_shell_charges
+
+    def to_plotter(self, grid_name: str = "reference_grid", **kwargs):
+        """Return a BasinOverlapPlotter for visualizing QTAIM/ELF overlap basins."""
+        from baderkit.plotting import BasinOverlapPlotter
+
+        return BasinOverlapPlotter(self, grid_name=grid_name, **kwargs)

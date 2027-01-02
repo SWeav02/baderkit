@@ -70,11 +70,18 @@ plotting = [
     "pyvista>=0.47.0,<=0.49.3",
 ]
 gui = [
+    "pillow",
+    "psutil>=5.9",
+]
+legacy-gui = [
     "pyvista>=0.47.0,<=0.49.3",
     "pyvistaqt>=0.6.0,<=0.14.1",
     "qtpy>=2.0.0,<3.0",
     "PyQt5",
     "pillow",
+]
+dft = [
+    "keyring>=24.0",
 ]
 test = [
     "pytest",
@@ -118,6 +125,7 @@ include-package-data = false
 baderkit = [
     "ui/gui/stylesheets/*.qss",
     "ui/gui/stylesheets/*.svg",
+    "ui/server/static/*.html",
 ]
 # Note, the default is to include everything, but I don't want to ship test
 # files. I could switch this to use exclude-package-data in the future.

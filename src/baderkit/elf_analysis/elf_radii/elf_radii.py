@@ -626,6 +626,12 @@ class ElfRadii(BaseElfAnalysis):
 
         return normals, b
 
+    def to_plotter(self, grid_name: str = "reference_grid", **kwargs):
+        """Return an ElfRadiiPlotter for visualizing Voronoi planes and ELF profiles."""
+        from baderkit.plotting import ElfRadiiPlotter
+
+        return ElfRadiiPlotter(self, grid_name=grid_name, **kwargs)
+
     def _get_possible_voronoi_planes(
         self,
         unique_atoms: NDArray[int],

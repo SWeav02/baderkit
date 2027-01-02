@@ -588,7 +588,7 @@ def init_by_approx_persistence(
         shape,
         max_change=max_cart_offset,
     )
-    refined_vox = extrema_vox.copy()
+    refined_vox = extrema_vox.astype(np.float64)
     refined_vox[root_indices] = refined_vox_subset
     roots, root_indices = update_extrema_roots(extrema_labels, labels, images)
 

@@ -1,1 +1,1 @@
-::: src.baderkit.elf_analysis.ElfLabeler
+::: src.baderkit.elf_analysis.elf_labeler.elf_labeler.ElfLabeler

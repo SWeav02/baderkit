@@ -69,6 +69,8 @@ nav:
     - Installation: getting_started/installation.md
     - Basic Usage: getting_started/usage.md
     - Plotting: getting_started/plotting.md
+    - BaderKit Studio GUI: getting_started/gui.md
+    - DFT Automation (MP + QE/GPAW): getting_started/dft_automation.md
   - Theory and Methods:
     - Theory:
       - Bader: theory/bader/background.md
@@ -98,6 +100,11 @@ nav:
       - BaderPlotter: api_reference/plotting/bader.md
       - BadelfPlotter: api_reference/plotting/badelf.md
       - ElfLabelerPlotter: api_reference/plotting/elf_labeler.md
+      - ElfRadiiPlotter: api_reference/plotting/elf_radii.md
+      - BasinOverlapPlotter: api_reference/plotting/overlap.md
+      - CriticalPointsPlotter: api_reference/plotting/critical_points.md
+    - DFT Automation:
+      - baderkit.dft: api_reference/dft.md
   - Tutorials: 
     - tutorials/index.md
     - VASP:

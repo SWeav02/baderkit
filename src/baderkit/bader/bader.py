@@ -1050,13 +1050,14 @@ class Bader(BaseAnalysis):
 
         """
         if self._saddle1_ref_values is None:
-            # we get these values during each bader method anyways, so
-            # we run this here.
-            self._saddle1_ref_values = self.reference_grid.total[
-                self.saddle1_vox[:, 0],
-                self.saddle1_vox[:, 1],
-                self.saddle1_vox[:, 2],
-            ]
+            if len(self.saddle1_vox) == 0:
+                self._saddle1_ref_values = np.empty(0, dtype=np.float64)
+            else:
+                self._saddle1_ref_values = self.reference_grid.total[
+                    self.saddle1_vox[:, 0],
+                    self.saddle1_vox[:, 1],
+                    self.saddle1_vox[:, 2],
+                ]
 
         return self._saddle1_ref_values.round(10)
 
@@ -1071,13 +1072,14 @@ class Bader(BaseAnalysis):
 
         """
         if self._saddle2_ref_values is None:
-            # we get these values during each bader method anyways, so
-            # we run this here.
-            self._saddle2_ref_values = self.reference_grid.total[
-                self.saddle2_vox[:, 0],
-                self.saddle2_vox[:, 1],
-                self.saddle2_vox[:, 2],
-            ]
+            if len(self.saddle2_vox) == 0:
+                self._saddle2_ref_values = np.empty(0, dtype=np.float64)
+            else:
+                self._saddle2_ref_values = self.reference_grid.total[
+                    self.saddle2_vox[:, 0],
+                    self.saddle2_vox[:, 1],
+                    self.saddle2_vox[:, 2],
+                ]
 
         return self._saddle2_ref_values.round(10)
 
@@ -1456,12 +1458,25 @@ class Bader(BaseAnalysis):
             use_minima=use_minima,
         )
         saddle_vox = np.argwhere(saddle_mask)
+        if len(saddle_vox) == 0:
+            setattr(self, f"_saddle{saddle_type}_vox", np.empty((0, 3), dtype=np.int64))
+            setattr(
+                self, f"_saddle{saddle_type}_frac", np.empty((0, 3), dtype=np.float64)
+            )
+            setattr(
+                self,
+                f"_saddle{saddle_type}_connections",
+                np.empty((0, 4), dtype=np.int16),
+            )
+            return
+
         saddle_connections = get_saddle_connections(
             saddle_coords=saddle_vox,
             data=self.reference_grid.total,
             labels=labels,
             images=images,
             use_minima=use_minima,
+            vacuum_label=len(extrema_vox),
         )
         refined_coords, _, _ = refine_critical_points(
             critical_coords=saddle_vox,
@@ -1491,24 +1506,23 @@ class Bader(BaseAnalysis):
         saddle_mask[:] = False
         if len(saddle_vox) > 0:
             saddle_mask[saddle_vox[:, 0], saddle_vox[:, 1], saddle_vox[:, 2]] = True
+            important = remove_low_persistence_saddles(
+                data=self.reference_grid.total,
+                labels=labels,
+                saddle_mask=saddle_mask,
+                saddle_vox=saddle_vox,
+                persistence_tol=self.persistence_tol * 10,
+                matrix=self.reference_grid.matrix,
+                max_cart_offset=0.5,
+                min_cart_offset=self.reference_grid.max_point_dist * 2,
+                n_divide=3,
+            )
+            saddle_vox = saddle_vox[important]
+            saddle_connections = saddle_connections[important]
 
-        important = remove_low_persistence_saddles(
-            data=self.reference_grid.total,
-            labels=labels,
-            saddle_mask=saddle_mask,
-            saddle_vox=saddle_vox,
-            persistence_tol=self.persistence_tol * 10,
-            matrix=self.reference_grid.matrix,
-            max_cart_offset=0.5,
-            min_cart_offset=self.reference_grid.max_point_dist * 2,
-            n_divide=3,
-        )
-        saddle_vox = saddle_vox[important]
         setattr(self, f"_saddle{saddle_type}_vox", saddle_vox)
         setattr(self, f"_saddle{saddle_type}_frac", saddle_vox / shape)
-        setattr(
-            self, f"_saddle{saddle_type}_connections", saddle_connections[important]
-        )
+        setattr(self, f"_saddle{saddle_type}_connections", saddle_connections)
         t1 = time.time()
         logging.info("Saddle Location Complete")
         logging.info(f"Time: {round(t1 - t0, 2)}")
