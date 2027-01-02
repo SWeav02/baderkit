@@ -1036,7 +1036,9 @@ def test_favicon_transform_grid_auto_output_and_hpc_console(live_server, tmp_pat
         assert rh.status == 200
     after_log = srv.workspace.get_console()
     assert len(after_log) > before_len
-    assert any("HPC" in str(e.get("title", "")) for e in after_log[before_len:])
+    assert any(
+        "Exported Inputs" in str(e.get("title", "")) for e in after_log[before_len:]
+    )
 
 
 def test_elf_radii_summary_and_tab_grids_manager(live_server):

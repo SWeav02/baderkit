@@ -278,12 +278,12 @@
 
   /* Segmented Sub-bar inside Calculate & View */
   .seg-bar {
-    display: grid; grid-template-columns: repeat(4, 1fr);
+    display: grid; grid-template-columns: repeat(3, 1fr);
     gap: 2px; padding: 3px; border-radius: 7px;
     background: var(--bg); border: 1px solid var(--border);
     flex: 0 0 auto;
   }
-  #pane-view .seg-bar { grid-template-columns: repeat(3, 1fr); }
+  .seg-bar.two { grid-template-columns: repeat(2, 1fr); }
   .seg-btn {
     min-width: 0; overflow: hidden; text-overflow: ellipsis;
     border: 0; background: transparent; color: var(--text-muted);
@@ -742,10 +742,9 @@
         <span class="sidebar-collapsed-lbl">Controls</span>
       </div>
       <div class="sidebar-body">
-        <!-- CALCULATE TAB (Structure | DFT | QTAIM | Tools — defaults to QTAIM) -->
+        <!-- CALCULATE TAB (DFT | QTAIM | Tools — defaults to QTAIM) -->
         <div id="pane-calculate" class="stab-pane active">
           <div class="seg-bar">
-            <button class="seg-btn" data-sub="structure">Structure</button>
             <button class="seg-btn" data-sub="dft">DFT</button>
             <button class="seg-btn active" data-sub="qtaim">QTAIM</button>
             <button class="seg-btn" data-sub="tools">Tools</button>
@@ -797,8 +796,8 @@
             </div>
           </div>
 
-          <!-- Sub-pane: Structure (Materials Project, File Open, Cell Transforms) -->
-          <div id="sub-structure" class="sub-pane">
+          <!-- Sub-pane: DFT Automation -->
+          <div id="sub-dft" class="sub-pane">
             <!-- MP Key Warning -->
             <div id="warn-mp" class="warn-banner" style="display:none;">
               <button class="warn-head" type="button" data-toggle="warn-mp">
@@ -813,108 +812,6 @@
               </div>
             </div>
 
-            <div class="card">
-              <div class="card-title">
-                <span>Materials Project Search</span>
-                <span id="mp-src-badge" class="badge" style="display:none;"></span>
-              </div>
-              <div class="row">
-                <input id="mp-query" class="grow" type="text" placeholder="e.g. NaCl, Ca2N, Ca-N, mp-149" />
-                <button id="mp-search-btn" class="btn primary sm" type="button">Search</button>
-              </div>
-              <details id="mp-filters" style="font-size:0.8em;">
-                <summary class="muted" style="cursor:pointer;user-select:none;">Filters &amp; Sort</summary>
-                <div class="grid2" style="margin-top:6px;gap:6px;">
-                  <div><label class="field-lbl">E_hull ≤ (eV)</label><input id="mp-flt-ehull" type="number" step="0.01" min="0" placeholder="any" /></div>
-                  <div><label class="field-lbl">Max Sites</label><input id="mp-flt-nsites" type="number" min="1" placeholder="any" /></div>
-                  <div><label class="field-lbl">Gap Min (eV)</label><input id="mp-flt-bgmin" type="number" step="0.1" min="0" placeholder="any" /></div>
-                  <div><label class="field-lbl">Gap Max (eV)</label><input id="mp-flt-bgmax" type="number" step="0.1" min="0" placeholder="any" /></div>
-                  <div>
-                    <label class="field-lbl">Crystal System</label>
-                    <select id="mp-flt-csys">
-                      <option value="">Any</option>
-                      <option value="Cubic">Cubic</option>
-                      <option value="Hexagonal">Hexagonal</option>
-                      <option value="Tetragonal">Tetragonal</option>
-                      <option value="Trigonal">Trigonal</option>
-                      <option value="Orthorhombic">Orthorhombic</option>
-                      <option value="Monoclinic">Monoclinic</option>
-                      <option value="Triclinic">Triclinic</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label class="field-lbl">Sort By</label>
-                    <select id="mp-flt-sort">
-                      <option value="energy_above_hull">Stability (E_hull)</option>
-                      <option value="nsites">Smallest cell (sites)</option>
-                      <option value="band_gap">Band gap ↑</option>
-                      <option value="-band_gap">Band gap ↓</option>
-                      <option value="formula_pretty">Formula A–Z</option>
-                    </select>
-                  </div>
-                </div>
-                <div style="margin-top:6px;">
-                  <label class="field-lbl">Exclude Elements (comma-separated)</label>
-                  <input id="mp-flt-excl" type="text" placeholder="e.g. Pb, Cd, Hg" />
-                </div>
-              </details>
-              <div class="row" style="justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;font-size:0.78em;">
-                <span id="mp-idx-status" class="muted">Offline index: checking…</span>
-                <div class="row" style="gap:4px;">
-                  <button id="mp-idx-check" class="btn sm" type="button">Check Updates</button>
-                  <button id="mp-idx-build" class="btn sm" type="button">Build / Reindex</button>
-                </div>
-              </div>
-              <div id="mp-results" class="tbl-wrap" style="max-height:200px;display:none;"></div>
-              <div id="mp-pager" class="row" style="display:none;justify-content:space-between;align-items:center;font-size:0.78em;">
-                <button id="mp-prev-btn" class="btn sm" type="button">‹ Prev</button>
-                <span id="mp-page-info" class="muted mono">Page 1 / 1</span>
-                <button id="mp-next-btn" class="btn sm" type="button">Next ›</button>
-              </div>
-            </div>
-
-            <div class="card">
-              <div class="card-title">
-                <span>Open Structure File</span>
-                <div class="row" style="gap:4px;">
-                  <input id="dft-struct-upload" type="file" accept=".cif,.vasp,.poscar,.contcar,.xsf,.json,.txt,*" style="display:none;" />
-                  <button id="dft-struct-upload-btn" class="btn sm primary" type="button">+ Open File…</button>
-                </div>
-              </div>
-              <div class="muted" style="font-size:0.84em;">Load a POSCAR, CONTCAR, CIF, XSF, or JSON structure directly into a new viewport tab.</div>
-            </div>
-
-            <div class="card">
-              <div class="card-title">Cell &amp; Density Transform <span class="help-tip" tabindex="0">?<span class="help-pop">Fast geometric cell transform with periodic linear density resampling (no DFT re-run). Opens the transformed structure and grids in a new tab.</span></span></div>
-              <div>
-                <label class="field-lbl">Transform</label>
-                <select id="tr-mode">
-                  <option value="conventional">Primitive → Conventional</option>
-                  <option value="primitive">Conventional → Primitive</option>
-                  <option value="niggli">Niggli Reduced Cell</option>
-                  <option value="custom">Custom 3×3 Matrix</option>
-                </select>
-              </div>
-              <div id="tr-custom-wrap" style="display:none;">
-                <label class="field-lbl">Transformation Matrix (rows act on a, b, c)</label>
-                <div class="grid3" style="gap:4px;">
-                  <input id="tr-m00" type="number" step="1" value="1" />
-                  <input id="tr-m01" type="number" step="1" value="0" />
-                  <input id="tr-m02" type="number" step="1" value="0" />
-                  <input id="tr-m10" type="number" step="1" value="0" />
-                  <input id="tr-m11" type="number" step="1" value="1" />
-                  <input id="tr-m12" type="number" step="1" value="0" />
-                  <input id="tr-m20" type="number" step="1" value="0" />
-                  <input id="tr-m21" type="number" step="1" value="0" />
-                  <input id="tr-m22" type="number" step="1" value="1" />
-                </div>
-              </div>
-              <button id="tr-run-btn" class="btn primary block" type="button">Transform &amp; Open New Tab</button>
-            </div>
-          </div>
-
-          <!-- Sub-pane: DFT Automation -->
-          <div id="sub-dft" class="sub-pane">
             <!-- QE Missing Warning (shown only when QE is selected & missing) -->
             <div id="warn-qe" class="warn-banner" style="display:none;">
               <button class="warn-head" type="button" data-toggle="warn-qe">
@@ -979,11 +876,75 @@
 
             <div class="card">
               <div class="card-title">
-                <span>Target Structure</span>
-                <button id="dft-goto-struct-btn" class="btn sm" type="button">Change…</button>
+                <span>Structure</span>
+                <span id="mp-src-badge" class="badge" style="display:none;"></span>
               </div>
-              <div id="dft-vp-struct-info" class="muted" style="font-size:0.86em;">
-                Open a structure in the <b>Structure</b> tab to load it into the viewer. DFT runs on the active viewport tab.
+              <div id="dft-vp-struct-info" class="muted" style="font-size:0.84em;">
+                Select a Materials Project entry or open a local structure file to load it into the viewer. DFT runs on the active viewport tab.
+              </div>
+              <div class="seg-bar two" role="tablist" aria-label="Structure source">
+                <button class="seg-btn active" type="button" data-dft-src="mp">Materials Project</button>
+                <button class="seg-btn" type="button" data-dft-src="file">Local File</button>
+              </div>
+              <div id="dft-src-mp" style="display:flex;flex-direction:column;gap:8px;">
+                <div class="row">
+                  <input id="mp-query" class="grow" type="text" placeholder="e.g. NaCl, Ca2N, Ca-N, mp-149" />
+                  <button id="mp-search-btn" class="btn primary sm" type="button">Search</button>
+                </div>
+                <details id="mp-filters" style="font-size:0.8em;">
+                  <summary class="muted" style="cursor:pointer;user-select:none;">Filters &amp; Sort</summary>
+                  <div class="grid2" style="margin-top:6px;gap:6px;">
+                    <div><label class="field-lbl">E_hull ≤ (eV)</label><input id="mp-flt-ehull" type="number" step="0.01" min="0" placeholder="any" /></div>
+                    <div><label class="field-lbl">Max Sites</label><input id="mp-flt-nsites" type="number" min="1" placeholder="any" /></div>
+                    <div><label class="field-lbl">Gap Min (eV)</label><input id="mp-flt-bgmin" type="number" step="0.1" min="0" placeholder="any" /></div>
+                    <div><label class="field-lbl">Gap Max (eV)</label><input id="mp-flt-bgmax" type="number" step="0.1" min="0" placeholder="any" /></div>
+                    <div>
+                      <label class="field-lbl">Crystal System</label>
+                      <select id="mp-flt-csys">
+                        <option value="">Any</option>
+                        <option value="Cubic">Cubic</option>
+                        <option value="Hexagonal">Hexagonal</option>
+                        <option value="Tetragonal">Tetragonal</option>
+                        <option value="Trigonal">Trigonal</option>
+                        <option value="Orthorhombic">Orthorhombic</option>
+                        <option value="Monoclinic">Monoclinic</option>
+                        <option value="Triclinic">Triclinic</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label class="field-lbl">Sort By</label>
+                      <select id="mp-flt-sort">
+                        <option value="energy_above_hull">Stability (E_hull)</option>
+                        <option value="nsites">Smallest cell (sites)</option>
+                        <option value="band_gap">Band gap ↑</option>
+                        <option value="-band_gap">Band gap ↓</option>
+                        <option value="formula_pretty">Formula A–Z</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div style="margin-top:6px;">
+                    <label class="field-lbl">Exclude Elements (comma-separated)</label>
+                    <input id="mp-flt-excl" type="text" placeholder="e.g. Pb, Cd, Hg" />
+                  </div>
+                </details>
+                <div class="row" style="justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;font-size:0.78em;">
+                  <span id="mp-idx-status" class="muted">Offline index: checking…</span>
+                  <div class="row" style="gap:4px;">
+                    <button id="mp-idx-check" class="btn sm" type="button">Check Updates</button>
+                    <button id="mp-idx-build" class="btn sm" type="button">Build / Reindex</button>
+                  </div>
+                </div>
+                <div id="mp-results" class="tbl-wrap" style="max-height:200px;display:none;"></div>
+                <div id="mp-pager" class="row" style="display:none;justify-content:space-between;align-items:center;font-size:0.78em;">
+                  <button id="mp-prev-btn" class="btn sm" type="button">‹ Prev</button>
+                  <span id="mp-page-info" class="muted mono">Page 1 / 1</span>
+                  <button id="mp-next-btn" class="btn sm" type="button">Next ›</button>
+                </div>
+              </div>
+              <div id="dft-src-file" style="display:none;flex-direction:column;gap:8px;">
+                <input id="dft-struct-upload" type="file" accept=".cif,.vasp,.poscar,.contcar,.xsf,.json,.txt,*" style="display:none;" />
+                <button id="dft-struct-upload-btn" class="btn primary block" type="button">+ Open Structure File…</button>
+                <div class="muted" style="font-size:0.82em;">Load a POSCAR, CONTCAR, CIF, XSF, or JSON structure directly into a new viewport tab.</div>
               </div>
             </div>
 
@@ -1156,7 +1117,7 @@
               </details>
               <div class="grid2">
                 <button id="dft-run-btn" class="btn primary" type="button">Calculate Charge Density</button>
-                <button id="dft-hpc-btn" class="btn" type="button">Export HPC</button>
+                <button id="dft-hpc-btn" class="btn" type="button">Export Inputs</button>
               </div>
             </div>
           </div>
@@ -1208,6 +1169,34 @@
                 </div>
               </details>
               <button id="gr-run-btn" class="btn primary block" type="button">Run Grid Tool</button>
+            </div>
+
+            <div class="card">
+              <div class="card-title">Cell &amp; Density Transform <span class="help-tip" tabindex="0">?<span class="help-pop">Fast geometric cell transform with periodic linear density resampling (no DFT re-run). Opens the transformed structure and grids in a new tab.</span></span></div>
+              <div>
+                <label class="field-lbl">Transform</label>
+                <select id="tr-mode">
+                  <option value="conventional">Primitive → Conventional</option>
+                  <option value="primitive">Conventional → Primitive</option>
+                  <option value="niggli">Niggli Reduced Cell</option>
+                  <option value="custom">Custom 3×3 Matrix</option>
+                </select>
+              </div>
+              <div id="tr-custom-wrap" style="display:none;">
+                <label class="field-lbl">Transformation Matrix (rows act on a, b, c)</label>
+                <div class="grid3" style="gap:4px;">
+                  <input id="tr-m00" type="number" step="1" value="1" />
+                  <input id="tr-m01" type="number" step="1" value="0" />
+                  <input id="tr-m02" type="number" step="1" value="0" />
+                  <input id="tr-m10" type="number" step="1" value="0" />
+                  <input id="tr-m11" type="number" step="1" value="1" />
+                  <input id="tr-m12" type="number" step="1" value="0" />
+                  <input id="tr-m20" type="number" step="1" value="0" />
+                  <input id="tr-m21" type="number" step="1" value="0" />
+                  <input id="tr-m22" type="number" step="1" value="1" />
+                </div>
+              </div>
+              <button id="tr-run-btn" class="btn primary block" type="button">Transform &amp; Open New Tab</button>
             </div>
           </div>
         </div>
@@ -2126,7 +2115,7 @@
 
         <div class="card">
           <div class="card-title">Default Calculation Output Folder</div>
-          <div class="muted" style="font-size:0.78em;">Used automatically for DFT runs and HPC exports when Workdir is left blank.</div>
+          <div class="muted" style="font-size:0.78em;">Used automatically for DFT runs and input exports when Workdir is left blank.</div>
           <div class="row">
             <input id="set-out-dir" class="grow" type="text" placeholder="~/BaderKit_Calculations" />
             <button class="btn sm" type="button" data-browse="set-out-dir" data-mode="dir">Browse…</button>
@@ -5761,13 +5750,18 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       b.classList.add("active");
       state.activeRunSub = b.dataset.sub;
       $(`sub-${b.dataset.sub}`).classList.add("active");
-      if (b.dataset.sub === "dft" || b.dataset.sub === "structure") refreshDftStatus();
+      if (b.dataset.sub === "dft") refreshDftStatus();
       render3DSlices();
     }));
-    $("dft-goto-struct-btn").addEventListener("click", () => {
-      const btn = document.querySelector('[data-sub="structure"]');
-      if (btn) btn.click();
-    });
+    document.querySelectorAll("[data-dft-src]").forEach((b) => b.addEventListener("click", () => {
+      const src = b.dataset.dftSrc;
+      document.querySelectorAll("[data-dft-src]").forEach((x) => x.classList.toggle("active", x === b));
+      $("dft-src-mp").style.display = src === "mp" ? "flex" : "none";
+      $("dft-src-file").style.display = src === "file" ? "flex" : "none";
+      if ($("mp-src-badge") && $("mp-src-badge").textContent) {
+        $("mp-src-badge").style.display = src === "mp" ? "inline-block" : "none";
+      }
+    }));
     document.querySelectorAll("[data-vsub]").forEach((b) => b.addEventListener("click", () => {
       document.querySelectorAll("[data-vsub]").forEach((x) => x.classList.remove("active"));
       document.querySelectorAll("#pane-view .sub-pane").forEach((x) => x.classList.remove("active"));
@@ -6362,7 +6356,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       const outDir = $("dft-workdir").value.trim() || null;
       try {
         const rawPreset = $("dft-preset").value;
-        const res = await runTrackedCalc("hpc", `Exporting HPC bundle (${$("dft-engine").value.toUpperCase()})`, () =>
+        const res = await runTrackedCalc("hpc", `Exporting input files (${$("dft-engine").value.toUpperCase()})`, () =>
           api("/api/dft/export-hpc", {
             method: "POST",
             body: {
@@ -6374,8 +6368,8 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
             },
           })
         );
-        toast(`Exported HPC bundle to ${res.out_dir}`);
-      } catch (e) { logClientError("HPC export failed", e.message); }
+        toast(`Exported input files to ${res.out_dir}`);
+      } catch (e) { logClientError("Input export failed", e.message); }
     });
 
     // Grid Tools & Cell/Density Transform

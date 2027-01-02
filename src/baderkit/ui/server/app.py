@@ -1932,7 +1932,7 @@ class _BaderKitHandler(BaseHTTPRequestHandler):
             )
             srv.log_console(
                 "dft",
-                f"Exported HPC Bundle ({engine.upper()})",
+                f"Exported Inputs ({engine.upper()})",
                 f"Structure={struct.composition.reduced_formula}, preset={preset}\nSaved to {out_dir}",
             )
             self._send_json({"out_dir": str(out_dir)})
