@@ -106,7 +106,7 @@ jobs:
           npm run tauri build
 
       - name: Upload unsigned installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: baderkit-desktop-${{ matrix.target_triple }}
           path: |
