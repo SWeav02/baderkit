@@ -136,6 +136,7 @@ def test_build_isosurface_roi_mask_and_slice():
 
 
 def test_new_plotters_and_base_analysis_grid_name_fix():
+    pytest.importorskip("pyvista")
     chg = Grid.from_vasp(TEST_CHGCAR)
     elf = Grid.from_vasp(TEST_ELFCAR)
 

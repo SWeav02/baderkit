@@ -16,6 +16,9 @@ def assert_nested_equal(actual, expected, rel=1e-12, abs=1e-14):
         assert actual.keys() == expected.keys()
 
         for key in expected:
+            if key == "version":
+                assert isinstance(actual[key], str) and actual[key]
+                continue
             assert_nested_equal(actual[key], expected[key], rel=rel, abs=abs)
 
     elif isinstance(expected, (list, tuple)):

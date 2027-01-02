@@ -124,7 +124,10 @@ export function Viewport3D({
     if (showLattice && geometryData.lattice_edges) {
       const pts: THREE.Vector3[] = [];
       for (const [p0, p1] of geometryData.lattice_edges) {
-        pts.push(new THREE.Vector3(...p0), new THREE.Vector3(...p1));
+        pts.push(
+          new THREE.Vector3(p0[0], p0[1], p0[2]),
+          new THREE.Vector3(p1[0], p1[1], p1[2])
+        );
       }
       group.add(
         new THREE.LineSegments(
@@ -135,7 +138,8 @@ export function Viewport3D({
     }
 
     if (geometryData.center && controlsRef.current) {
-      centerRef.current.set(...geometryData.center);
+      const [cx, cy, cz] = geometryData.center;
+      centerRef.current.set(cx, cy, cz);
       controlsRef.current.target.copy(centerRef.current);
     }
   }, [geometryData, showLattice]);
