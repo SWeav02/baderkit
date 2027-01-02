@@ -507,18 +507,89 @@ def build_isosurface(
         mask_arr = np.asarray(mask, dtype=np.bool_)
         if not np.any(mask_arr):
             return MeshBuffer.empty()
+        nx, ny, nz = full_shape
+        base_ox, base_oy, base_oz = 0, 0, 0
+        if (
+            bounds is not None
+            and bounds.repeat_isosurface
+            and _is_bounds_expanded(bounds)
+        ):
+            fa0, fa1 = float(bounds.a_min), float(bounds.a_max)
+            fb0, fb1 = float(bounds.b_min), float(bounds.b_max)
+            fc0, fc1 = float(bounds.c_min), float(bounds.c_max)
+            ix0, ix1 = int(np.floor(fa0 * nx)), int(np.ceil(fa1 * nx))
+            iy0, iy1 = int(np.floor(fb0 * ny)), int(np.ceil(fb1 * ny))
+            iz0, iz1 = int(np.floor(fc0 * nz)), int(np.ceil(fc1 * nz))
+            if ix1 <= ix0:
+                ix1 = ix0 + 1
+            if iy1 <= iy0:
+                iy1 = iy0 + 1
+            if iz1 <= iz0:
+                iz1 = iz0 + 1
+            len_x, len_y, len_z = (ix1 - ix0 + 1), (iy1 - iy0 + 1), (iz1 - iz0 + 1)
+            total_exp = len_x * len_y * len_z
+            auto_step = 1
+            if total_exp > 2_000_000:
+                auto_step = max(2, int(np.ceil((total_exp / 1_500_000) ** (1.0 / 3.0))))
+            if auto_step > 1:
+                tx = np.arange(ix0, ix1 + 1, auto_step) % nx
+                ty = np.arange(iy0, iy1 + 1, auto_step) % ny
+                tz = np.arange(iz0, iz1 + 1, auto_step) % nz
+                data = data[np.ix_(tx, ty, tz)]
+                mask_arr = mask_arr[np.ix_(tx, ty, tz)]
+                full_shape = (
+                    max(2, (nx + auto_step - 1) // auto_step),
+                    max(2, (ny + auto_step - 1) // auto_step),
+                    max(2, (nz + auto_step - 1) // auto_step),
+                )
+                base_ox, base_oy, base_oz = (
+                    ix0 // auto_step,
+                    iy0 // auto_step,
+                    iz0 // auto_step,
+                )
+                downsample = 1
+                nx_s, ny_s, nz_s = full_shape
+                box_frac_bounds = (
+                    base_ox / nx_s,
+                    (base_ox + data.shape[0] - 1) / nx_s,
+                    base_oy / ny_s,
+                    (base_oy + data.shape[1] - 1) / ny_s,
+                    base_oz / nz_s,
+                    (base_oz + data.shape[2] - 1) / nz_s,
+                )
+            else:
+                tx = np.arange(ix0, ix1 + 1) % nx
+                ty = np.arange(iy0, iy1 + 1) % ny
+                tz = np.arange(iz0, iz1 + 1) % nz
+                data = data[np.ix_(tx, ty, tz)]
+                mask_arr = mask_arr[np.ix_(tx, ty, tz)]
+                base_ox, base_oy, base_oz = ix0, iy0, iz0
+                box_frac_bounds = (
+                    ix0 / nx,
+                    ix1 / nx,
+                    iy0 / ny,
+                    iy1 / ny,
+                    iz0 / nz,
+                    iz1 / nz,
+                )
+        else:
+            # Close periodic [0.0, 1.0]^3 cell so masked basins cap cleanly on +a/+b/+c too
+            data = np.pad(data, ((0, 1), (0, 1), (0, 1)), mode="wrap")
+            mask_arr = np.pad(mask_arr, ((0, 1), (0, 1), (0, 1)), mode="wrap")
+
+        cur_shape = data.shape
         xs = np.where(mask_arr.any(axis=(1, 2)))[0]
         ys = np.where(mask_arr.any(axis=(0, 2)))[0]
         zs = np.where(mask_arr.any(axis=(0, 1)))[0]
-        x0, x1 = max(0, int(xs[0]) - 1), min(full_shape[0], int(xs[-1]) + 2)
-        y0, y1 = max(0, int(ys[0]) - 1), min(full_shape[1], int(ys[-1]) + 2)
-        z0, z1 = max(0, int(zs[0]) - 1), min(full_shape[2], int(zs[-1]) + 2)
+        x0, x1 = max(0, int(xs[0]) - 1), min(cur_shape[0], int(xs[-1]) + 2)
+        y0, y1 = max(0, int(ys[0]) - 1), min(cur_shape[1], int(ys[-1]) + 2)
+        z0, z1 = max(0, int(zs[0]) - 1), min(cur_shape[2], int(zs[-1]) + 2)
         sub_data = data[x0:x1, y0:y1, z0:z1].copy()
         sub_mask = mask_arr[x0:x1, y0:y1, z0:z1]
         bg = float(iso_value) - 1.0 - max(1.0, float(np.ptp(sub_data)))
         sub_data[~sub_mask] = bg
         data = sub_data
-        origin = (x0, y0, z0)
+        origin = (base_ox + x0, base_oy + y0, base_oz + z0)
         periodic_pad = False
     elif (
         bounds is not None and bounds.repeat_isosurface and _is_bounds_expanded(bounds)

@@ -421,7 +421,7 @@
     font-size: 0.78em !important; height: 24px;
   }
   .console-img-thumb {
-    max-width: 340px; max-height: 220px;
+    max-width: 440px; max-height: 240px;
     width: auto; height: auto;
     object-fit: contain; cursor: zoom-in; border-radius: 5px;
     border: 1px solid var(--border); display: block;
@@ -2143,6 +2143,7 @@
             <input id="set-ram" type="number" min="128" max="65536" step="128" value="1536" style="width:160px;" />
             <span class="muted">MB soft RAM cap (inactive tabs spill automatically to disk)</span>
           </div>
+          <label class="chk" style="margin-top:8px;"><input id="set-warn-elf-ref" type="checkbox" checked />Warn when running ELF methods without an ELF reference grid</label>
         </div>
         <div class="card">
           <div class="card-title">
@@ -2195,6 +2196,24 @@
     <div class="modal-body" style="text-align:center;">
       <img id="lb-img" alt="Expanded plot" />
       <div id="lb-meta" class="muted mono" style="font-size:0.8em;margin-top:8px;"></div>
+    </div>
+  </div>
+</div>
+
+<div id="elf-warn-modal" class="modal-bg">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ew-title" style="max-width:460px;">
+    <div class="modal-head">
+      <span id="ew-title">⚠ No ELF Reference Grid Selected</span>
+      <button class="btn sm ghost" data-close="elf-warn-modal" aria-label="Close">✕</button>
+    </div>
+    <div class="modal-body" style="display:flex;flex-direction:column;gap:10px;">
+      <div id="ew-msg" style="line-height:1.45;"></div>
+      <label class="chk"><input id="elf-warn-dont-show" type="checkbox" />Don't show this warning again</label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close="elf-warn-modal">Cancel</button>
+      <button id="ew-files-btn" class="btn" type="button">Manage Files…</button>
+      <button id="ew-proceed-btn" class="btn primary" type="button">Proceed Anyway</button>
     </div>
   </div>
 </div>
@@ -2344,6 +2363,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       customThemes: {}, customColormaps: {},
       shortcuts: { ...DEFAULT_SHORTCUTS },
       maxRamMb: 1536, consoleHeight: 240, sidebarWidth: 350,
+      suppressElfRefWarning: false,
     },
     tabs: [],
     activeTabId: null,
@@ -3895,10 +3915,13 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
     renderVisibilityList(res);
   }
 
-  function renderVisibilityList(res) {
+  function renderVisibilityList(res, keepSelectedMode = false) {
     const tables = res?.tables || {};
     const atype = res?.analysis_type || "";
-    const hasBasin = Boolean((tables.atoms && tables.atoms.length) || (tables.basins && tables.basins.length) || (tables.features && tables.features.length));
+    const hasAtoms = Boolean(tables.atoms && tables.atoms.length);
+    const hasBasins = Boolean(tables.basins && tables.basins.length);
+    const hasFeatures = Boolean(tables.features && tables.features.length);
+    const hasBasin = hasAtoms || hasBasins || hasFeatures;
     const hasCp = Boolean(atype === "critical_points" || atype === "bader" || (tables.critical_points && tables.critical_points.length));
     const hasVor = Boolean(atype === "elf_radii" || atype === "badelf");
     const hasMorse = Boolean(res?.summary?.has_morse_graph || atype === "critical_points");
@@ -3920,35 +3943,62 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
     }
 
     const box = $("vis-list");
+    const selEl = $("vis-mode-sel");
     if (!hasBasin) { box.innerHTML = ""; return; }
-    const selMode = $("vis-mode-sel").value;
-    let rows = tables.atoms || tables.basins || tables.features || [];
-    let mode = tables.atoms ? "atom" : (tables.basins ? "basin" : "feature");
-    if (selMode === "atom" && tables.atoms) { rows = tables.atoms; mode = "atom"; }
-    else if (selMode === "basin" && tables.basins) { rows = tables.basins; mode = "basin"; }
-    else if (selMode === "feature" && tables.features) { rows = tables.features; mode = "feature"; }
-    box.innerHTML = rows.map((r) => `
+
+    // Populate mode dropdown with only the modes actually available on this analysis
+    const opts = [{ value: "all", label: "Show All (unfiltered)" }];
+    if (hasAtoms) opts.push({ value: "atom", label: "By Atom" });
+    if (hasBasins) opts.push({ value: "basin", label: "By Basin" });
+    if (hasFeatures) opts.push({ value: "feature", label: "By Chemical Feature" });
+    const validVals = new Set(opts.map((o) => o.value));
+    const prevUi = selEl.value;
+    const sceneMode = state.currentScene?.basin_mode;
+    selEl.innerHTML = opts.map((o) => `<option value="${o.value}">${o.label}</option>`).join("");
+    let selMode = "all";
+    if (keepSelectedMode && validVals.has(prevUi)) selMode = prevUi;
+    else if (sceneMode && validVals.has(sceneMode)) selMode = sceneMode;
+    else if (validVals.has(prevUi)) selMode = prevUi;
+    selEl.value = selMode;
+
+    if (selMode === "all") {
+      box.innerHTML = `<div class="muted" style="padding:4px 2px;font-size:0.82em;">Showing all basins (unfiltered). Choose a mode above to filter.</div>`;
+      return;
+    }
+
+    const rows = selMode === "atom" ? tables.atoms : (selMode === "basin" ? tables.basins : tables.features);
+    const activeSceneList = sceneMode === selMode
+      ? (selMode === "atom" ? state.currentScene?.visible_atoms_basins : (selMode === "basin" ? state.currentScene?.visible_basins : state.currentScene?.visible_features))
+      : null;
+    const checkedSet = Array.isArray(activeSceneList) ? new Set(activeSceneList.map(Number)) : null;
+
+    box.innerHTML = (rows || []).map((r) => {
+      const isChecked = checkedSet ? checkedSet.has(Number(r.index)) : true;
+      return `
       <label class="vis-row">
-        <span class="row"><input type="checkbox" checked data-vmode="${mode}" data-vidx="${r.index}" /><b>${esc(r.label ?? `#${r.index}`)}</b></span>
+        <span class="row"><input type="checkbox" ${isChecked ? "checked" : ""} data-vmode="${selMode}" data-vidx="${r.index}" /><b>${esc(r.label ?? `#${r.index}`)}</b></span>
         <span class="mono muted">${r.charge !== undefined && r.charge !== null ? fmtNum(r.charge) : ""}</span>
-      </label>
-    `).join("");
+      </label>`;
+    }).join("");
     box.querySelectorAll("input[type=checkbox]").forEach((cb) => cb.addEventListener("change", applyVisibilityFilter));
   }
 
   async function applyVisibilityFilter() {
     if (!state.activeTabId) return;
-    const checks = Array.from(document.querySelectorAll("#vis-list input[type=checkbox]"));
-    const checked = checks.filter((c) => c.checked).map((c) => parseInt(c.dataset.vidx, 10));
-    if (checked.length === checks.length) {
-      await patchSceneAndRefresh({ basin_mode: "all", visible_basins: [], visible_atoms_basins: [], visible_features: [] }, false);
+    const selMode = $("vis-mode-sel").value;
+    if (selMode === "all") {
+      const patch = { basin_mode: "all", visible_basins: [], visible_atoms_basins: [], visible_features: [] };
+      if (state.currentScene) Object.assign(state.currentScene, patch);
+      await patchSceneAndRefresh(patch, false);
       return;
     }
-    const mode = checks[0]?.dataset.vmode;
-    const patch = { basin_mode: "selected", visible_basins: [], visible_atoms_basins: [], visible_features: [] };
-    if (mode === "atom") patch.visible_atoms_basins = checked;
-    else if (mode === "basin") patch.visible_basins = checked;
-    else patch.visible_features = checked;
+    const checks = Array.from(document.querySelectorAll("#vis-list input[type=checkbox]"));
+    const checked = checks.filter((c) => c.checked).map((c) => parseInt(c.dataset.vidx, 10));
+    const patch = { basin_mode: selMode, visible_basins: [], visible_atoms_basins: [], visible_features: [] };
+    if (selMode === "atom") patch.visible_atoms_basins = checked;
+    else if (selMode === "basin") patch.visible_basins = checked;
+    else if (selMode === "feature") patch.visible_features = checked;
+    if (state.currentScene) Object.assign(state.currentScene, patch);
     await patchSceneAndRefresh(patch, false);
   }
 
@@ -4190,8 +4240,19 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
     const cmap = sl.cmap || "viridis";
     const rev = Boolean(sl.reverse_cmap);
     const style = sl.style || "heatmap"; // heatmap | bader_bw | color_topo
+    // Preserve true physical plane aspect ratio (no squishing along u or v)
+    const duPhys = (Array.isArray(sl.u_range) && sl.u_range.length === 2)
+      ? Math.max(1e-6, Math.abs(Number(sl.u_range[1]) - Number(sl.u_range[0])))
+      : cols;
+    const dvPhys = (Array.isArray(sl.v_range) && sl.v_range.length === 2)
+      ? Math.max(1e-6, Math.abs(Number(sl.v_range[1]) - Number(sl.v_range[0])))
+      : rows;
+    const maxPhys = Math.max(duPhys, dvPhys);
     const scale = opts.scale || Math.max(2, Math.min(4, Math.floor(260 / Math.max(rows, cols))));
-    const W = cols * scale, H = rows * scale;
+    const baseLong = Math.max(260, Math.min(1000, opts.maxPx || Math.max(cols, rows) * scale));
+    const W = Math.max(32, Math.round(baseLong * (duPhys / maxPhys)));
+    const H = Math.max(32, Math.round(baseLong * (dvPhys / maxPhys)));
+    const strokeUnit = Math.max(1.0, Math.min(W, H) / 140);
     canvas.width = W;
     canvas.height = H;
     const ctx = canvas.getContext("2d");
@@ -4242,7 +4303,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
     // Contour lines (thin crisp black on B&W, subtle white/dark on color)
     if (sl.contours && sl.contours.length) {
       ctx.strokeStyle = style === "bader_bw" ? "rgba(17,24,39,0.75)" : "rgba(255,255,255,0.45)";
-      ctx.lineWidth = style === "bader_bw" ? Math.max(0.8, scale * 0.28) : Math.max(0.7, scale * 0.25);
+      ctx.lineWidth = Math.max(0.7, strokeUnit * 0.42);
       for (const level of sl.contours) {
         const segs = level.segments || [];
         ctx.beginPath();
@@ -4263,7 +4324,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       const bSegs = topo.basin_boundaries || [];
       if (bPolys.length || bSegs.length) {
         ctx.strokeStyle = style === "bader_bw" ? "#000000" : "#ffffff";
-        ctx.lineWidth = Math.max(1.6, scale * 0.65);
+        ctx.lineWidth = Math.max(1.4, strokeUnit * 0.85);
         ctx.beginPath();
         if (bPolys.length) {
           for (const pl of bPolys) {
@@ -4292,7 +4353,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       const bp = topo.bond_paths || [];
       if (bp.length) {
         ctx.strokeStyle = style === "bader_bw" ? "#000000" : "#fde047";
-        ctx.lineWidth = Math.max(1.8, scale * 0.72);
+        ctx.lineWidth = Math.max(1.6, strokeUnit * 0.95);
         ctx.beginPath();
         for (const seg of bp) {
           ctx.moveTo(seg[0] * W, (1 - seg[1]) * H);
@@ -4302,7 +4363,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       }
       for (const cp of topo.critical_points || []) {
         const px = cp.u * W, py = (1 - cp.v) * H;
-        const r = Math.max(2.6, scale * 1.15);
+        const r = Math.max(2.6, strokeUnit * 1.45);
         ctx.beginPath();
         ctx.arc(px, py, r, 0, Math.PI * 2);
         if (style === "bader_bw") {
@@ -4321,7 +4382,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       }
       for (const a of topo.atoms || []) {
         const px = a.u * W, py = (1 - a.v) * H;
-        const r = Math.max(3.5, scale * 1.6);
+        const r = Math.max(3.5, strokeUnit * 2.0);
         ctx.beginPath();
         ctx.arc(px, py, r, 0, Math.PI * 2);
         ctx.fillStyle = style === "bader_bw" ? "#000000" : (a.color || "#38bdf8");
@@ -4346,7 +4407,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       });
       ctx.closePath();
       ctx.strokeStyle = style === "bader_bw" ? "#111827" : "rgba(226,232,240,0.9)";
-      ctx.lineWidth = Math.max(1.4, scale * 0.55);
+      ctx.lineWidth = Math.max(1.2, strokeUnit * 0.7);
       ctx.stroke();
     }
     return { W, H, scale };
@@ -4406,12 +4467,12 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
     wrap.append(meta);
     body.appendChild(wrap);
 
-    // Unified export canvas builder
+    // Unified export canvas builder (uses actual aspect-correct canvas dimensions)
     const buildExportCanvas = () => {
-      const pad = 16, cbW = style === "bader_bw" ? 0 : 18, labelW = style === "bader_bw" ? 0 : 72;
-      const w = cols * scale, h = rows * scale;
+      const pad = 16, cbW = style === "bader_bw" ? 0 : 18, labelW = style === "bader_bw" ? 0 : 78;
+      const w = canvas.width, h = canvas.height;
       const out = document.createElement("canvas");
-      out.width = w + pad * 2 + cbW + labelW + (style === "bader_bw" ? 0 : 16);
+      out.width = Math.max(260, w + pad * 2 + cbW + labelW + (style === "bader_bw" ? 0 : 16));
       out.height = h + pad * 2 + 24;
       const g = out.getContext("2d");
       g.fillStyle = style === "bader_bw" ? "#ffffff" : "#111827";
@@ -5825,19 +5886,67 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       } catch (e) { toast(e.message, "err"); }
     });
 
-    // Analysis
-    $("an-run-btn").addEventListener("click", async () => {
-      if (!state.activeTabId) return toast("Open a grid first", "err");
+    // Analysis (with ELF-reference check popup for ELF-based methods)
+    const ELF_METHODS = new Set(["badelf", "elf_labeler", "elf_radii", "overlap"]);
+    const hasElfReference = (tab) => {
+      const ref = tab?.grids?.reference_grid;
+      if (!ref) return false;
+      const dt = String(ref.data_type || "").toLowerCase();
+      if (dt === "elf") return true;
+      if (/elf/i.test(String(ref.name || ref.path || ""))) return true;
+      const chg = tab?.grids?.charge_grid;
+      const rmin = Number(ref.min), rmax = Number(ref.max);
+      if (chg && ref.path !== chg.path && Number.isFinite(rmin) && Number.isFinite(rmax) && rmin >= -0.05 && rmax <= 1.05) {
+        return true;
+      }
+      return false;
+    };
+    let pendingAnalysis = null;
+    const launchAnalysis = async (type, params) => {
       try {
-        const type = $("an-type").value;
-        const params = {};
-        if (type === "bader" || type === "badelf") {
-          params.method = $("an-method").value;
-          params.vacuum_tol = parseFloat($("an-vac").value || "0.001");
-        }
         await api(`/api/tabs/${state.activeTabId}/analyze`, { method: "POST", body: { analysis_type: type, params } });
         toast(`Started ${type} analysis`);
       } catch (e) { toast(e.message, "err"); }
+    };
+    $("ew-proceed-btn").addEventListener("click", async () => {
+      const dontShow = Boolean($("elf-warn-dont-show")?.checked);
+      $("elf-warn-modal").classList.remove("open");
+      if (dontShow) {
+        try { await saveSettingPatch({ suppressElfRefWarning: true }); } catch (_) {}
+      }
+      if (pendingAnalysis) {
+        const { type, params } = pendingAnalysis;
+        pendingAnalysis = null;
+        await launchAnalysis(type, params);
+      }
+    });
+    $("ew-files-btn").addEventListener("click", () => {
+      pendingAnalysis = null;
+      $("elf-warn-modal").classList.remove("open");
+      openTabFilesModal();
+    });
+    $("set-warn-elf-ref").addEventListener("change", () => {
+      saveSettingPatch({ suppressElfRefWarning: !$("set-warn-elf-ref").checked }).catch((e) => toast(e.message, "err"));
+    });
+    $("an-run-btn").addEventListener("click", async () => {
+      if (!state.activeTabId) return toast("Open a grid first", "err");
+      const type = $("an-type").value;
+      const params = {};
+      if (type === "bader" || type === "badelf") {
+        params.method = $("an-method").value;
+        params.vacuum_tol = parseFloat($("an-vac").value || "0.001");
+      }
+      const tab = state.tabs.find((t) => t.id === state.activeTabId);
+      if (ELF_METHODS.has(type) && !state.settings.suppressElfRefWarning && !hasElfReference(tab)) {
+        const ref = tab?.grids?.reference_grid;
+        const refName = ref ? (ref.name || String(ref.path || "").split(/[\\/]/).pop()) : "none";
+        $("ew-msg").innerHTML = `You are running <b>${esc(type)}</b>, which expects an ELF/localization reference grid (e.g. <code>ELFCAR</code>), but the active reference grid is <b class="mono">${esc(refName)}</b>.<br/><br/>Do you want to proceed anyway, or open <b>Manage Files…</b> to attach an ELF file?`;
+        $("elf-warn-dont-show").checked = false;
+        pendingAnalysis = { type, params };
+        $("elf-warn-modal").classList.add("open");
+        return;
+      }
+      await launchAnalysis(type, params);
     });
     $("vis-all-btn").addEventListener("click", async () => {
       document.querySelectorAll("#vis-list input[type=checkbox]").forEach((c) => { c.checked = true; });
@@ -5847,7 +5956,10 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
       document.querySelectorAll("#vis-list input[type=checkbox]").forEach((c) => { c.checked = false; });
       await applyVisibilityFilter();
     });
-    $("vis-mode-sel").addEventListener("change", () => renderVisibilityList(state.currentResults));
+    $("vis-mode-sel").addEventListener("change", async () => {
+      renderVisibilityList(state.currentResults, true);
+      await applyVisibilityFilter();
+    });
     ["cp-show", "cp-t-maxima", "cp-t-saddle2", "cp-t-saddle1", "cp-t-minima", "cp-conn-show", "cp-c-s2m", "cp-c-s1min", "cp-c-s1s2", "mf-zero-flux", "mf-minima-walls", "vor-show"].forEach((id) => {
       $(id).addEventListener("change", () => {
         const cpTypes = [];
@@ -6811,6 +6923,7 @@ import { TrackballControls } from "three/addons/controls/TrackballControls.js";
     $("set-contrast").checked = Boolean(s.highContrast);
     $("set-motion").checked = Boolean(s.reducedMotion);
     $("set-ram").value = s.maxRamMb || 1536;
+    if ($("set-warn-elf-ref")) $("set-warn-elf-ref").checked = !Boolean(s.suppressElfRefWarning);
     state.recordingShortcut = null;
     refreshDftStatus();
     renderGallery();

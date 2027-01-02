@@ -638,11 +638,17 @@ def extract_analysis_payload(
         if isinstance(vc, dict) and vc:
             summary["valence_counts"] = _json_safe(vc)
 
-    # Basin / feature table
-    if analysis_type == "bader":
-        b_charges = getattr(analysis, "basin_charges", None)
-        b_vols = getattr(analysis, "basin_volumes", None)
-        b_fracs = getattr(analysis, "maxima_frac", None)
+    # Basin / feature table (support Bader, ElfLabeler, and Badelf uniformly)
+    lbl_obj = getattr(analysis, "labeler", None)
+    if analysis_type in ("bader", "elf_labeler", "badelf"):
+        b_src = (
+            analysis
+            if getattr(analysis, "basin_charges", None) is not None
+            else lbl_obj
+        )
+        b_charges = getattr(b_src, "basin_charges", None) if b_src is not None else None
+        b_vols = getattr(b_src, "basin_volumes", None) if b_src is not None else None
+        b_fracs = getattr(b_src, "maxima_frac", None) if b_src is not None else None
         if b_charges is not None:
             tables["basins"] = _json_safe(
                 [
@@ -659,13 +665,14 @@ def extract_analysis_payload(
                     for i in range(len(b_charges))
                 ]
             )
-    elif analysis_type == "elf_labeler":
-        features = getattr(analysis, "types_in_system", None)
+    if analysis_type in ("elf_labeler", "badelf"):
+        f_src = lbl_obj if lbl_obj is not None else analysis
+        features = getattr(f_src, "types_in_system", None)
         if features is not None:
             tables["features"] = [
                 {"index": i, "label": str(f)} for i, f in enumerate(features)
             ]
-    elif analysis_type == "overlap":
+    if analysis_type == "overlap":
         pol = getattr(analysis, "polarization_indexes", None)
         atomicity = getattr(analysis, "atomicities", None)
         depths = getattr(analysis, "attractor_depths", None)

@@ -443,3 +443,39 @@ def test_periodic_manifolds_flush_and_repeat_toggles():
     cp_all = build_critical_points(cp, bounds=b_all_rep)
     assert len(cp_no["points"]) == len(cp_unit["points"])
     assert len(cp_all["points"]) > len(cp_unit["points"])
+
+
+def test_slice_plane_physical_aspect_ratio_ranges():
+    from baderkit.plotting.scene import build_slice_plane
+
+    chg = Grid.from_vasp(TEST_CHGCAR)
+    sl = build_slice_plane(
+        chg, hkl=(0, 1, -1), offset=0.5, resolution=80, clip_to_cell=True
+    )
+    du = abs(sl["u_range"][1] - sl["u_range"][0])
+    dv = abs(sl["v_range"][1] - sl["v_range"][0])
+    assert du > 0 and dv > 0
+    # Ca2N (0 1 -1) slice is strongly elongated (not square)
+    ratio = max(du, dv) / min(du, dv)
+    assert ratio > 1.35
+
+
+def test_masked_isosurface_caps_all_six_faces():
+    from baderkit.elf_analysis.elf_labeler.elf_labeler import ElfLabeler
+
+    chg = Grid.from_vasp(TEST_CHGCAR)
+    elf = Grid.from_vasp(TEST_FOLDER / "ELFCAR")
+    el = ElfLabeler(charge_grid=chg, reference_grid=elf)
+    inv_lat = np.linalg.inv(elf.matrix)
+
+    for t_idx in (0, 1, 2):
+        mask = el.type_basin_labels == t_idx
+        caps = build_isosurface(
+            elf, 0.0869, mask=mask, cap_boundary=True, include_surface=False
+        )
+        assert caps.n_triangles > 0
+        fc = caps.vertices.astype(np.float64) @ inv_lat
+        neg = [int(np.sum(fc[:, d] < 1e-3)) for d in range(3)]
+        pos = [int(np.sum(fc[:, d] > 1 - 1e-3)) for d in range(3)]
+        assert neg == pos
+        assert all(c > 0 for c in pos)

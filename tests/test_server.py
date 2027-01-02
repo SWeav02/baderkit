@@ -1114,3 +1114,105 @@ def _get_tab_from_server(base: str, token: str, tab_id: str) -> dict:
     with _req(base, "/api/tabs", token=token) as rt:
         tabs = json.loads(rt.read().decode("utf-8"))["tabs"]
     return next(t for t in tabs if t["id"] == tab_id)
+
+
+def test_suppress_elf_ref_warning_setting_persists(live_server, tmp_path, monkeypatch):
+    monkeypatch.setenv("BADERKIT_HOME", str(tmp_path / "home"))
+    _, base, token = live_server
+    with _req(base, "/api/settings", token=token) as rg:
+        cfg0 = json.loads(rg.read().decode("utf-8"))
+        assert cfg0["suppressElfRefWarning"] is False
+    with _req(
+        base,
+        "/api/settings",
+        token=token,
+        method="PATCH",
+        body={"suppressElfRefWarning": True},
+    ) as rp:
+        cfg1 = json.loads(rp.read().decode("utf-8"))
+        assert cfg1["suppressElfRefWarning"] is True
+    with _req(base, "/api/settings/reset", token=token, method="POST", body={}) as rr:
+        cfg2 = json.loads(rr.read().decode("utf-8"))
+        assert cfg2["suppressElfRefWarning"] is False
+
+
+def test_badelf_selection_modes_and_feature_mask(live_server):
+    _, base, token = live_server
+    with _req(
+        base,
+        "/api/tabs/open",
+        token=token,
+        method="POST",
+        body={"charge_path": str(TEST_CHGCAR), "reference_path": str(TEST_ELFCAR)},
+    ) as ro:
+        tab_id = json.loads(ro.read().decode("utf-8"))["tab"]["id"]
+
+    with _req(
+        base,
+        f"/api/tabs/{tab_id}/analyze",
+        token=token,
+        method="POST",
+        body={"analysis_type": "badelf", "params": {}},
+    ) as ra:
+        job_id = json.loads(ra.read().decode("utf-8"))["job"]["id"]
+
+    import time
+
+    for _ in range(120):
+        with _req(base, "/api/jobs", token=token) as rj:
+            jobs = json.loads(rj.read().decode("utf-8"))["jobs"]
+        st = next((j for j in jobs if j["id"] == job_id), None)
+        if st and st["status"] in ("completed", "failed"):
+            assert st["status"] == "completed", st.get("error")
+            break
+        time.sleep(0.25)
+    else:
+        pytest.fail("badelf job timed out")
+
+    # BadELF must expose atoms, basins, AND features tables
+    with _req(base, f"/api/tabs/{tab_id}/results", token=token) as rr:
+        tables = json.loads(rr.read().decode("utf-8"))["tables"]
+        assert len(tables["atoms"]) > 0
+        assert len(tables["basins"]) > 0
+        assert len(tables["features"]) == 3
+
+    def _surf_tris():
+        with _req(base, f"/api/tabs/{tab_id}/meshes/surface", token=token) as rm:
+            return int(rm.headers["X-Triangles"])
+
+    all_tris = _surf_tris()
+    assert all_tris > 0
+
+    # Filter by single chemical feature (index 0)
+    with _req(
+        base,
+        f"/api/tabs/{tab_id}/scene",
+        token=token,
+        method="PATCH",
+        body={"basin_mode": "feature", "visible_features": [0]},
+    ) as rp:
+        assert rp.status == 200
+    feat0_tris = _surf_tris()
+    assert 0 < feat0_tris < all_tris
+
+    # Empty visible_features list hides all (None button behavior)
+    with _req(
+        base,
+        f"/api/tabs/{tab_id}/scene",
+        token=token,
+        method="PATCH",
+        body={"basin_mode": "feature", "visible_features": []},
+    ) as rp:
+        assert rp.status == 200
+    assert _surf_tris() == 0
+
+    # Back to unfiltered "all"
+    with _req(
+        base,
+        f"/api/tabs/{tab_id}/scene",
+        token=token,
+        method="PATCH",
+        body={"basin_mode": "all"},
+    ) as rp:
+        assert rp.status == 200
+    assert _surf_tris() == all_tris

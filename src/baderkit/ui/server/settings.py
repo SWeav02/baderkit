@@ -22,6 +22,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "numPrecision": "auto",  # "auto" | "2" | "3" | "4"
     "highContrast": False,
     "reducedMotion": False,
+    "suppressElfRefWarning": False,
     "customThemes": {},
     "customColormaps": {},
     "shortcuts": {

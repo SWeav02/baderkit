@@ -247,19 +247,63 @@ def _run_analysis_on_tab_locked(
     return {"tab_id": tab.id, "analysis_type": analysis_type}
 
 
+def _resolve_label_arrays(analysis):
+    """Return (atom_labels, basin_labels, feature_labels) across analysis types."""
+    atom_lbls = getattr(analysis, "atom_labels", None)
+
+    labeler = getattr(analysis, "labeler", None)
+    feature_lbls = getattr(analysis, "type_basin_labels", None)
+    if feature_lbls is None and labeler is not None:
+        feature_lbls = getattr(labeler, "type_basin_labels", None)
+
+    basin_lbls = getattr(analysis, "maxima_basin_labels", None)
+    if basin_lbls is None:
+        for attr in ("bader", "elf_bader"):
+            sub = getattr(analysis, attr, None)
+            if sub is not None:
+                basin_lbls = getattr(sub, "maxima_basin_labels", None)
+                if basin_lbls is not None:
+                    break
+    if basin_lbls is None and labeler is not None:
+        sub = getattr(labeler, "elf_bader", None)
+        if sub is not None:
+            basin_lbls = getattr(sub, "maxima_basin_labels", None)
+
+    return atom_lbls, basin_lbls, feature_lbls
+
+
 def _compute_basin_mask(tab, grid: Grid) -> np.ndarray | None:
     analysis = tab.analysis
     if analysis is None:
         return None
     scene = tab.scene
-    if scene.basin_mode == "all":
+    mode = str(scene.basin_mode or "all").lower()
+    if mode == "all":
         return None
-    if scene.visible_basins and hasattr(analysis, "maxima_basin_labels"):
-        return np.isin(analysis.maxima_basin_labels, scene.visible_basins)
-    if scene.visible_atoms_basins and hasattr(analysis, "atom_labels"):
-        return np.isin(analysis.atom_labels, scene.visible_atoms_basins)
-    if scene.visible_features and hasattr(analysis, "type_basin_labels"):
-        return np.isin(analysis.type_basin_labels, scene.visible_features)
+    atom_lbls, basin_lbls, feature_lbls = _resolve_label_arrays(analysis)
+    gshape = tuple(int(x) for x in grid.shape)
+
+    def _mask_for(arr, idxs):
+        if arr is None or tuple(int(x) for x in arr.shape) != gshape:
+            return None
+        if not idxs:
+            return np.zeros(gshape, dtype=np.bool_)
+        return np.isin(arr, idxs)
+
+    if mode == "atom":
+        return _mask_for(atom_lbls, scene.visible_atoms_basins)
+    if mode == "basin":
+        return _mask_for(basin_lbls, scene.visible_basins)
+    if mode == "feature":
+        return _mask_for(feature_lbls, scene.visible_features)
+
+    # Legacy "selected" mode fallback
+    if scene.visible_features and feature_lbls is not None:
+        return _mask_for(feature_lbls, scene.visible_features)
+    if scene.visible_atoms_basins and atom_lbls is not None:
+        return _mask_for(atom_lbls, scene.visible_atoms_basins)
+    if scene.visible_basins and basin_lbls is not None:
+        return _mask_for(basin_lbls, scene.visible_basins)
     return None
 
 
